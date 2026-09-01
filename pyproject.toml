@@ -1,0 +1,21 @@
+[project]
+name = "yixuan_skills"
+version = "0.1.0"
+description = "Security automation skills collection"
+requires-python = ">=3.10"
+
+[project.optional-dependencies]
+daily-cve-report = [
+    "requests>=2.32.0",
+    "pyyaml>=6.0",
+]
+cve-http-filter = [
+    "requests>=2.32.0",
+    "httpx>=0.27.0",
+]
+pcap-generator = [
+    "scapy>=2.6.0",
+]
+
+[tool.uv]
+package = false
