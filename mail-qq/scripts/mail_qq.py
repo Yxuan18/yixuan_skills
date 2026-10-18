@@ -22,14 +22,11 @@ QQ Mail — SMTP 发送模块。
 from __future__ import annotations
 
 import logging
+import mimetypes
 import os
 import smtplib
 import sys
 from email.message import EmailMessage
-from email.mime.application import MIMEApplication
-from email.mime.image import MIMEImage
-from email.mime.multipart import MIMEMultipart
-from email.mime.text import MIMEText
 from os.path import basename
 from typing import Iterable, Sequence
 
@@ -82,37 +79,20 @@ def build_message(
 def attach_file(msg: EmailMessage, file_path: str) -> None:
     """将本地文件附加到邮件消息。
 
-    如果消息还不是 multipart（Python 3.14 中 EmailMessage 没有 make_multipart），
-    则重建为 MIMEMultipart 并保留原正文内容。
+    用 ``EmailMessage.make_mixed()`` 把已有正文包进 multipart/mixed 容器。
+    不要在重建时调用 ``get_payload()`` 再塞进 ``MIMEText``——当正文因为行太长
+    被 ``set_content`` 编成 base64 时，``get_payload()`` 返回的是**编码后的文本**，
+    再包一层 MIMEText 会二次编码，收件人只解一层，看到的就是 base64 乱码。
     """
     if not msg.is_multipart():
-        # Save existing content
-        existing_payload = msg.get_payload()
-        existing_ct = msg.get_content_type()
-        existing_subtype = existing_ct.split("/")[-1] if "/" in existing_ct else "plain"
-        # Rebuild as multipart container
-        new_msg = MIMEMultipart()
-        # Copy headers from original
-        for key, val in msg.items():
-            if key.lower() not in ("content-type", "content-transfer-encoding", "mime-version"):
-                new_msg[key] = val
-        # Restore original body
-        if existing_payload:
-            new_msg.attach(MIMEText(existing_payload, existing_subtype, "utf-8"))
-        # Replace the original message's internal state
-        msg._payload = new_msg._payload
-        msg._headers = new_msg._headers
-        msg._policy = new_msg.policy
+        msg.make_mixed()
 
     with open(file_path, "rb") as f:
         data = f.read()
     filename = basename(file_path)
-    if filename.lower().endswith((".png", ".jpg", ".jpeg", ".gif", ".bmp")):
-        mime = MIMEImage(data)
-    else:
-        mime = MIMEApplication(data, _subtype=filename.rsplit(".", 1)[-1] if "." in filename else "octet-stream")
-    mime.add_header("Content-Disposition", "attachment", filename=filename)
-    msg.attach(mime)
+    guessed = mimetypes.guess_type(filename)[0]
+    maintype, _, subtype = guessed.partition("/") if guessed else ("application", "", "octet-stream")
+    msg.add_attachment(data, maintype=maintype, subtype=subtype, filename=filename)
 
 
 # ---------- sending ----------
