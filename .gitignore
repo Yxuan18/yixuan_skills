@@ -34,6 +34,7 @@ venv/
 # Test artifacts
 tests/
 !mitre-cve-request/tests/
+!vul/kit/tests/
 .pytest_cache/
 requirements-test.txt
 

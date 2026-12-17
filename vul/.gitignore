@@ -1,0 +1,16 @@
+# local / runtime junk
+__pycache__/
+*.pyc
+*.pyo
+.DS_Store
+*.swp
+*.tmp
+*.log
+*.pcap
+*.pcapng
+.env
+.env.*
+# build outputs
+dist/
+*.tar
+*.tar.gz
