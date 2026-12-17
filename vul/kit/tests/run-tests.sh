@@ -1,13 +1,15 @@
 #!/bin/bash
 # usage: run-tests.sh [--keep] [--help]
 #
-# docker-image-builder kit 的回归 + 对抗性测试（不访问外网，不改宿主网络）。
-# 覆盖：delivery-check 9 项门禁的正反例、repro-verify 严格判读与证据校验、
-#       capture-pcap 参数/0 帧 fail-closed/本地 lo 抓包/归档、clean-delivery、status、--help 约定。
+# vul kit 的回归 + 对抗性测试（不访问外网，不改宿主网络）。
+# 覆盖：delivery-check 9 项门禁的正反例、repro-verify 严格判读/nonce 绑定/证据校验、
+#       capture-pcap 参数/0 帧 fail-closed/本地 lo 抓包/归档、clean-delivery、status、
+#       config、hooks guard、docker 脚本参数与 mock、pcapng 解析、--help 约定。
 # 末行：TESTS: PASS n/n 或 TESTS: FAIL
 set -uo pipefail
 SELF_DIR=$(cd "$(dirname "$0")" && pwd)
 KIT_DIR=$(cd "$SELF_DIR/.." && pwd)
+PLUGIN_ROOT=$(cd "$KIT_DIR/.." && pwd)
 S="$KIT_DIR/scripts"
 
 if [ "${1:-}" = "--help" ] || [ "${1:-}" = "-h" ]; then
@@ -23,6 +25,58 @@ mkdir -p "$CACHE"
 T=$(mktemp -d "$CACHE/kit-tests.XXXXXX")
 cleanup() { [ "$KEEP" -eq 1 ] && { echo "保留测试目录: $T"; return; }; rm -rf "$T"; }
 trap cleanup EXIT
+
+# 本机没有 GNU timeout 时用 Python 兼容垫片（脚本运行依赖 timeout）
+if ! command -v timeout >/dev/null 2>&1; then
+  mkdir -p "$T/bin"
+  cat > "$T/bin/timeout" <<'PY'
+#!/usr/bin/env python3
+import signal, subprocess, sys
+args = sys.argv[1:]
+kill_after = 1.0
+while args and args[0].startswith("-"):
+    if args[0] == "-k":
+        kill_after = float(args[1]); args = args[2:]
+    elif args[0] == "--":
+        args = args[1:]; break
+    else:
+        break
+if len(args) < 2:
+    sys.exit(2)
+duration = float(args[0]); cmd = args[1:]
+p = subprocess.Popen(cmd)
+try:
+    sys.exit(p.wait(timeout=duration))
+except subprocess.TimeoutExpired:
+    p.send_signal(signal.SIGTERM)
+    try:
+        p.wait(timeout=kill_after)
+    except subprocess.TimeoutExpired:
+        p.kill(); p.wait()
+    sys.exit(124)
+PY
+  chmod +x "$T/bin/timeout"
+  export PATH="$T/bin:$PATH"
+fi
+
+# 隔离用户配置与测试 nonce（不要受 ~/.config/vul 或外层环境影响）
+unset VUL_CONFIG DELIVERY_ALLOW_FORBIDDEN DELIVERY_ALLOW_TOPSEC || true
+export XDG_CONFIG_HOME="$T/xdg"
+mkdir -p "$XDG_CONFIG_HOME"
+TEST_NONCE="RV-TEST-NONCE-0001"
+export _VUL_TEST_NONCE="$TEST_NONCE"
+
+cat > "$T/test-config.json" <<'JSON'
+{
+  "image_prefix": "topsec",
+  "forbidden_literals": [],
+  "registry_mirror": "docker.1ms.run",
+  "proxy": {"probe_url": "https://www.google.com", "probe_proxy": "http://127.0.0.1:7890"},
+  "agent": {"max_subagents": 0, "instructions": []},
+  "capture": {"default_max_secs": 300}
+}
+JSON
+export VUL_CONFIG="$T/test-config.json"
 
 PASS=0
 FAIL=0
@@ -64,34 +118,63 @@ import hashlib, json, os, struct, sys
 d, cid = sys.argv[1], sys.argv[2]
 packets = int(sys.argv[3]) if len(sys.argv) > 3 else 1
 verdict = sys.argv[4] if len(sys.argv) > 4 else "PASS"
+fmt = sys.argv[5] if len(sys.argv) > 5 else "pcap"
+TEST_NONCE = os.environ.get("_VUL_TEST_NONCE", "RV-TEST-NONCE-0001")
 os.makedirs(os.path.join(d, "poc"), exist_ok=True)
 os.makedirs(os.path.join(d, "evidence"), exist_ok=True)
 low, up = cid.lower(), cid.upper()
 poc_rel = f"poc/{low}.py"
 pcap_rel = f"evidence/{up}.pcap"
 rep_rel = f"REPORT-{up}.md"
+
+code = {"PASS": 0, "FAIL": 1, "UNVERIFIED": 4}.get(verdict, 1)
 with open(os.path.join(d, poc_rel), "w") as f:
-    f.write('import sys\nprint("REPRO_VERDICT: PASS fixture")\nsys.exit(0)\n')
+    f.write(f'import sys\nprint("REPRO_VERDICT: {verdict} fixture")\nsys.exit({code})\n')
 with open(os.path.join(d, rep_rel), "w") as f:
-    f.write(f"# {up}\n\n**复现结果：{verdict}**\n\nfixture report\n")
+    f.write(f"# {up}\n\n**复现结果：{verdict}**\n\nfixture report (nonce {TEST_NONCE})\n")
 with open(os.path.join(d, "README.md"), "w") as f:
     f.write(f"# {up} fixture\n")
-entry = {"id": up, "title": "fixture", "verdict": verdict,
-         "evidence": "fixture evidence line", "poc": poc_rel, "report": rep_rel,
-         "verified_at": "2026-01-01T00:00:00Z"}
+
+entry = {
+    "id": up, "title": "fixture", "verdict": verdict,
+    "evidence": "fixture evidence line", "poc": poc_rel, "report": rep_rel,
+}
+if verdict == "PASS":
+    entry["verified_at"] = "2026-01-01T00:00:00Z"
+    entry["nonce"] = TEST_NONCE
+
 if packets >= 0:
     p = os.path.join(d, pcap_rel)
+    payload = (TEST_NONCE + " ").encode() + b"\x00" * 16
     with open(p, "wb") as f:
-        f.write(struct.pack("<IHHiIII", 0xa1b2c3d4, 2, 4, 0, 0, 65535, 1))
-        for i in range(packets):
-            payload = b"\x00" * 20
-            f.write(struct.pack("<IIII", i, 0, len(payload), len(payload)))
-            f.write(payload)
+        if fmt == "pcapng":
+            # SHB (28 bytes, little endian)
+            shb = struct.pack("<IIIHHqI", 0x0A0D0D0A, 28, 0x1A2B3C4D, 1, 0, -1, 28)
+            f.write(shb)
+            # Interface Description Block (IDB): linktype 1, snaplen 65535
+            f.write(struct.pack("<IIHHI", 1, 20, 1, 0, 65535))
+            f.write(struct.pack("<I", 20))
+            for i in range(packets):
+                pad = (4 - len(payload) % 4) % 4
+                total = 32 + len(payload) + pad
+                f.write(struct.pack("<IIIIIII", 6, total, 0, 0, i, len(payload), len(payload)))
+                f.write(payload + b"\x00" * pad)
+                f.write(struct.pack("<I", total))
+        else:
+            f.write(struct.pack("<IHHiIII", 0xa1b2c3d4, 2, 4, 0, 0, 65535, 1))
+            for i in range(packets):
+                f.write(struct.pack("<IIII", i, 0, len(payload), len(payload)))
+                f.write(payload)
     h = hashlib.sha256(open(p, "rb").read()).hexdigest()
     with open(os.path.join(d, "evidence", "SHA256SUMS"), "w") as f:
         f.write(f"{h}  {up}.pcap\n")
     entry.update({"pcap": pcap_rel, "pcap_sha256": h, "pcap_packets": packets})
-m = {"schema": 1, "software": "fixture", "version": "1.0", "cves": [entry]}
+
+m = {
+    "schema": 1, "software": "fixture", "version": "1.0",
+    "image": {"tag": "fixture:1.0", "digest": "sha256:" + "a" * 64},
+    "cves": [entry],
+}
 with open(os.path.join(d, "MANIFEST.json"), "w") as f:
     json.dump(m, f, ensure_ascii=False, indent=2)
 PY
@@ -100,15 +183,57 @@ gen() { python3 "$T/gen_fixture.py" "$@"; }
 CVE="CVE-2026-900001"
 LOW="cve-2026-900001"
 
-echo "== 1. 脚本 --help 与用法约定 =="
-for s in preflight delivery-check repro-verify capture-pcap verify-image export-image run-app analyze-image clean-delivery status; do
+echo "== 1. 脚本 --help / bash -n / 用法约定 =="
+for s in preflight delivery-check repro-verify capture-pcap verify-image export-image run-app analyze-image clean-delivery status config; do
   run "$S/$s.sh" --help
   assert_rc "$s.sh --help 退出 0" 0
 done
+for f in "$S"/*.sh "$KIT_DIR/tests/run-tests.sh" "$PLUGIN_ROOT/hooks/guard-bash.py"; do
+  if bash -n "$f" 2>/dev/null || python3 -c 'import sys; compile(open(sys.argv[1]).read(), sys.argv[1], "exec")' "$f" 2>/dev/null; then
+    PASS=$((PASS+1)); echo "  [ok]   语法检查 $(basename "$f")"
+  else
+    FAIL=$((FAIL+1)); echo "  [FAIL] 语法检查 $(basename "$f")"
+  fi
+done
+for py in "$S"/vul_common.py "$S"/vul_config.py "$S"/../templates/poc-template.py "$PLUGIN_ROOT/hooks/guard-bash.py"; do
+  if python3 -c 'import sys; compile(open(sys.argv[1]).read(), sys.argv[1], "exec")' "$py" 2>/dev/null; then
+    PASS=$((PASS+1)); echo "  [ok]   python 语法 $(basename "$py")"
+  else
+    FAIL=$((FAIL+1)); echo "  [FAIL] python 语法 $(basename "$py")"
+  fi
+done
 run "$S/delivery-check.sh" /nonexistent-dir-xyz
 assert_rc "delivery-check 不存在目录 → 2" 2
+run "$S/preflight.sh" --profile bogus
+assert_rc "preflight 非法 profile → 2" 2
+run "$S/verify-image.sh" img --probe bogus
+assert_rc "verify-image 非法 probe → 2" 2
+run "$S/export-image.sh"
+assert_rc "export-image 缺 image → 2" 2
+run "$S/analyze-image.sh"
+assert_rc "analyze-image 缺 image → 2" 2
+run "$S/run-app.sh"
+assert_rc "run-app 缺 image → 2" 2
 
-echo "== 2. delivery-check 正例 =="
+echo "== 2. config =="
+assert_file "插件 config.json 存在" "$PLUGIN_ROOT/config.json"
+run "$S/config.sh" get image_prefix
+assert_rc "config get image_prefix → 0" 0
+assert_out "image_prefix=topsec" "topsec"
+cat > "$T/cfg_acme.json" <<'JSON'
+{"image_prefix":"acme","forbidden_literals":[],"agent":{"max_subagents":5,
+ "instructions":["You may launch up to 5 sub-agents, depending on the nature of the task."]}}
+JSON
+run env VUL_CONFIG="$T/cfg_acme.json" "$S/config.sh" get image_prefix
+assert_out "自定义 image_prefix=acme" "acme"
+run env VUL_CONFIG="$T/cfg_acme.json" "$S/config.sh" get agent.max_subagents
+assert_out "自定义 agent.max_subagents=5" "5"
+run env VUL_CONFIG="$T/cfg_acme.json" "$S/config.sh" show
+assert_out "config show 含自指令" "You may launch up to 5 sub-agents"
+run env VUL_CONFIG="$T/cfg_acme.json" "$S/config.sh" forbidden
+assert_out "forbidden 默认跟随 image_prefix" "acme"
+
+echo "== 3. delivery-check 正例 =="
 gen "$T/g_ok" "$CVE"
 run "$S/delivery-check.sh" "$T/g_ok"
 assert_rc "干净夹具 → 0" 0
@@ -130,7 +255,14 @@ gen "$T/g_unv" "$CVE" -1 UNVERIFIED
 run "$S/delivery-check.sh" "$T/g_unv"
 assert_rc "UNVERIFIED 条目无 PCAP 可通过 → 0" 0
 
-echo "== 3. delivery-check 反例（对抗） =="
+gen "$T/g_pcapng" "$CVE" 1 PASS pcapng
+run "$S/delivery-check.sh" "$T/g_pcapng"
+assert_rc "pcapng 夹具 → 0" 0
+run "$S/vul_common.py" pcap-packets "$T/g_pcapng/evidence/CVE-2026-900001.pcap"
+assert_rc "pcapng 解析包数 → 0" 0
+assert_out "pcapng 解析出 1 包" "1"
+
+echo "== 4. delivery-check 反例（对抗） =="
 gen "$T/g_nomanifest" "$CVE"; rm "$T/g_nomanifest/MANIFEST.json"
 run "$S/delivery-check.sh" "$T/g_nomanifest"
 assert_rc "缺 MANIFEST.json → 1" 1
@@ -163,15 +295,63 @@ PY
 run "$S/delivery-check.sh" "$T/g_noverified"
 assert_rc "PASS 缺 verified_at → 1" 1
 
+gen "$T/g_nononce" "$CVE"; python3 - "$T/g_nononce/MANIFEST.json" <<'PY'
+import json, sys
+p = sys.argv[1]; m = json.load(open(p)); m["cves"][0].pop("nonce", None)
+json.dump(m, open(p, "w"), ensure_ascii=False, indent=2)
+PY
+run "$S/delivery-check.sh" "$T/g_nononce"
+assert_rc "PASS 缺 nonce → 1" 1
+
+gen "$T/g_badnonce" "$CVE"; python3 - "$T/g_badnonce/MANIFEST.json" <<'PY'
+import json, sys
+p = sys.argv[1]; m = json.load(open(p)); m["cves"][0]["nonce"] = "RV-NOT-IN-PCAP"
+json.dump(m, open(p, "w"), ensure_ascii=False, indent=2)
+PY
+run "$S/delivery-check.sh" "$T/g_badnonce"
+assert_rc "nonce 不在 PCAP 中 → 1" 1
+
+gen "$T/g_nodigest" "$CVE"; python3 - "$T/g_nodigest/MANIFEST.json" <<'PY'
+import json, sys
+p = sys.argv[1]; m = json.load(open(p)); m["image"]["digest"] = ""
+json.dump(m, open(p, "w"), ensure_ascii=False, indent=2)
+PY
+run "$S/delivery-check.sh" "$T/g_nodigest"
+assert_rc "缺 image.digest → 1" 1
+
+gen "$T/g_notitle" "$CVE"; python3 - "$T/g_notitle/MANIFEST.json" <<'PY'
+import json, sys
+p = sys.argv[1]; m = json.load(open(p)); m["cves"][0]["title"] = ""
+json.dump(m, open(p, "w"), ensure_ascii=False, indent=2)
+PY
+run "$S/delivery-check.sh" "$T/g_notitle"
+assert_rc "缺 title → 1" 1
+
+gen "$T/g_repmismatch" "$CVE"; printf '# x\n\n**复现结果：FAIL**\n' > "$T/g_repmismatch/REPORT-CVE-2026-900001.md"
+run "$S/delivery-check.sh" "$T/g_repmismatch"
+assert_rc "报告 verdict 与 MANIFEST 不一致 → 1" 1
+
+gen "$T/g_repph" "$CVE"; printf '# CVE-XXXX-XXXXX\n\n**复现结果：PASS | FAIL | UNVERIFIED**\n' > "$T/g_repph/REPORT-CVE-2026-900001.md"
+run "$S/delivery-check.sh" "$T/g_repph"
+assert_rc "报告残留模板占位符 → 1" 1
+
 gen "$T/g_topsec" "$CVE"; echo "note: topsec appears here" >> "$T/g_topsec/REPORT-CVE-2026-900001.md"
 run "$S/delivery-check.sh" "$T/g_topsec"
-assert_rc "文档含 topsec 字面量 → 1" 1
+assert_rc "文档含敏感字面量 topsec → 1" 1
+run env DELIVERY_ALLOW_FORBIDDEN=1 "$S/delivery-check.sh" "$T/g_topsec"
+assert_rc "DELIVERY_ALLOW_FORBIDDEN=1 经同意放行 → 0" 0
 run env DELIVERY_ALLOW_TOPSEC=1 "$S/delivery-check.sh" "$T/g_topsec"
-assert_rc "DELIVERY_ALLOW_TOPSEC=1 经同意放行 → 0" 0
+assert_rc "旧变量 DELIVERY_ALLOW_TOPSEC=1 兼容 → 0" 0
+run env VUL_CONFIG="$T/cfg_acme.json" "$S/delivery-check.sh" "$T/g_topsec"
+assert_rc "自定义 forbidden=acme 时 topsec 不再被拦 → 0" 0
 
 gen "$T/g_log" "$CVE"; echo log > "$T/g_log/dumpcap.log"
 run "$S/delivery-check.sh" "$T/g_log"
 assert_rc "残留 .log → 1" 1
+
+gen "$T/g_hidden" "$CVE"; echo SECRET=1 > "$T/g_hidden/.env"
+run "$S/delivery-check.sh" "$T/g_hidden"
+assert_rc "隐藏项残留（.env）→ 1" 1
 
 gen "$T/g_docker" "$CVE"; mkdir "$T/g_docker/docker"; echo "FROM scratch" > "$T/g_docker/docker/Dockerfile"
 run "$S/delivery-check.sh" "$T/g_docker"
@@ -180,6 +360,15 @@ assert_rc "残留 docker/ 目录 → 1" 1
 gen "$T/g_unreg" "$CVE"; cp "$T/g_unreg/poc/$LOW.py" "$T/g_unreg/poc/cve-2026-900002.py"
 run "$S/delivery-check.sh" "$T/g_unreg"
 assert_rc "磁盘上有未登记 ID 的 POC → 1" 1
+
+gen "$T/g_crosswire" "$CVE"; python3 - "$T/g_crosswire/MANIFEST.json" <<'PY'
+import json, sys
+p = sys.argv[1]; m = json.load(open(p)); m["cves"][0]["poc"] = "poc/cve-2026-900002.py"
+json.dump(m, open(p, "w"), ensure_ascii=False, indent=2)
+PY
+cp "$T/g_crosswire/poc/$LOW.py" "$T/g_crosswire/poc/cve-2026-900002.py"
+run "$S/delivery-check.sh" "$T/g_crosswire"
+assert_rc "manifest 引用别的 ID 文件 → 1" 1
 
 gen "$T/g_syntax" "$CVE"; printf 'def broken(:\n' > "$T/g_syntax/poc/$LOW.py"
 run "$S/delivery-check.sh" "$T/g_syntax"
@@ -201,13 +390,17 @@ gen "$T/g_cvedir" "$CVE"; mkdir "$T/g_cvedir/CVE-2026-900001"
 run "$S/delivery-check.sh" "$T/g_cvedir"
 assert_rc "目录名含 ID → 1" 1
 
-echo "== 4. repro-verify（严格判读 + 证据校验） =="
-rv() { run "$S/repro-verify.sh" "$@"; }
-
+echo "== 5. repro-verify（严格判读 + nonce 绑定 + 证据校验） =="
 gen "$T/rv_ok" "$CVE"
+rv() { run "$S/repro-verify.sh" "$@"; }
 rv "$T/rv_ok/poc/$LOW.py" --cve "$CVE" --project "$T/rv_ok"
-assert_rc "合法 PASS + 有效 PCAP → 0" 0
+assert_rc "合法 PASS + 有效 PCAP + nonce → 0" 0
 assert_out "输出哨兵 REPRO_VERIFY: PASS" "REPRO_VERIFY: PASS"
+
+gen "$T/rv_badnonce" "$CVE"
+run env _VUL_TEST_NONCE="RV-OTHER-NONCE-0002" "$S/repro-verify.sh" "$T/rv_badnonce/poc/$LOW.py" --cve "$CVE" --project "$T/rv_badnonce"
+assert_rc "PCAP 不含本次 nonce → 1" 1
+assert_out "判 FAIL" "REPRO_VERIFY: FAIL"
 
 gen "$T/rv_failpass" "$CVE"
 cat > "$T/rv_failpass/poc/$LOW.py" <<'PY'
@@ -284,10 +477,19 @@ else FAIL=$((FAIL+1)); echo "  [FAIL] 超时未及时打断（$((t1 - t0))s）";
 gen "$T/rv_json" "$CVE"
 run "$S/repro-verify.sh" "$T/rv_json/poc/$LOW.py" --cve "$CVE" --project "$T/rv_json" --json
 assert_rc "--json 模式 → 0" 0
-if printf '%s' "$OUT" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["verdict"]=="PASS" and d["pcap_packets"]==1 and len(d["pcap_sha256"])==64'; then
+if printf '%s' "$OUT" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["verdict"]=="PASS" and d["pcap_packets"]==1 and len(d["pcap_sha256"])==64 and d.get("nonce")'; then
   PASS=$((PASS+1)); echo "  [ok]   --json 输出为合法 JSON 且字段正确"
 else
   FAIL=$((FAIL+1)); echo "  [FAIL] --json 输出不可解析或字段错误"; printf '%s\n' "$OUT" | head -5
+fi
+
+gen "$T/rv_json2" "$CVE"
+out_json=$("$S/repro-verify.sh" "$T/rv_json2/poc/$LOW.py" --cve "$CVE" --project "$T/rv_json2" --update-manifest --json 2>/dev/null)
+json_rc=$?
+if [ "$json_rc" -eq 0 ] && printf '%s' "$out_json" | python3 -c 'import json,sys; json.load(sys.stdin)'; then
+  PASS=$((PASS+1)); echo "  [ok]   --json + --update-manifest stdout 仍为纯 JSON"
+else
+  FAIL=$((FAIL+1)); echo "  [FAIL] --json + --update-manifest stdout 被污染 (rc=$json_rc)"; printf '%s\n' "$out_json" | head -3
 fi
 
 gen "$T/rv_manifest" "$CVE"
@@ -298,16 +500,18 @@ json.dump(m, open(p, "w"), ensure_ascii=False, indent=2)
 PY
 run "$S/repro-verify.sh" "$T/rv_manifest/poc/$LOW.py" --cve "$CVE" --project "$T/rv_manifest" --update-manifest
 assert_rc "--update-manifest → 0" 0
-if python3 - "$T/rv_manifest/MANIFEST.json" <<'PY'
+if python3 - "$T/rv_manifest/MANIFEST.json" "$TEST_NONCE" <<'PY'
 import json, sys
 m = json.load(open(sys.argv[1]))
 c = m["cves"][0]
 assert c["verdict"] == "PASS" and c["pcap_packets"] == 1 and len(c["pcap_sha256"]) == 64, c
+assert c.get("nonce") == sys.argv[2], c
+assert c.get("verified_at"), c
 PY
-then PASS=$((PASS+1)); echo "  [ok]   manifest 已回写 verdict/pcap 字段"
+then PASS=$((PASS+1)); echo "  [ok]   manifest 已回写 verdict/pcap/nonce/verified_at"
 else FAIL=$((FAIL+1)); echo "  [FAIL] manifest 未正确回写"; fi
 
-echo "== 5. capture-pcap（参数校验 / 0 帧 fail-closed / 本地 lo 抓包 / 归档） =="
+echo "== 6. capture-pcap（参数校验 / 0 帧 fail-closed / 本地 lo 抓包 / 归档） =="
 export CAPTURE_STATE_DIR="$T/capstate"
 run "$S/capture-pcap.sh" start T1
 assert_rc "start 不给 --port/--filter → 2" 2
@@ -316,10 +520,11 @@ assert_rc "非法 tag → 2" 2
 run "$S/capture-pcap.sh" start T1 --port 80 --filter "tcp port 80"
 assert_rc "--port 与 --filter 同时给 → 2" 2
 
-if timeout 5 dumpcap -D >/dev/null 2>&1; then
+if [ "$(uname -s)" = "Linux" ] && timeout 5 dumpcap -D >/dev/null 2>&1; then
   PORTE=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')
   run "$S/capture-pcap.sh" start T3 --iface lo --max-secs 30 --filter "tcp port 65534"
   assert_rc "start 0 流量过滤器 → 0" 0
+  assert_out "start 哨兵含 nonce" "nonce="
   run "$S/capture-pcap.sh" stop T3
   assert_rc "stop 0 帧 → 1（fail-closed）" 1
   assert_out "0 帧输出 FAIL" "CAPTURE_PCAP: FAIL"
@@ -351,6 +556,11 @@ PY
   assert_file "archive 生成 pcap" "$T/arch/evidence/CVE-2026-900009.pcap"
   assert_file "archive 生成 SHA256SUMS" "$T/arch/evidence/SHA256SUMS"
   assert_file "archive 生成 MAP.tsv" "$T/arch/evidence/MAP.tsv"
+  if grep -q '^file.*nonce$' "$T/arch/evidence/MAP.tsv"; then
+    PASS=$((PASS+1)); echo "  [ok]   MAP.tsv 含 nonce 列"
+  else
+    FAIL=$((FAIL+1)); echo "  [FAIL] MAP.tsv 缺 nonce 列"
+  fi
   ( cd "$T/arch/evidence" && sha256sum -c SHA256SUMS >/dev/null 2>&1 )
   if [ $? -eq 0 ]; then PASS=$((PASS+1)); echo "  [ok]   SHA256SUMS 自验通过"
   else FAIL=$((FAIL+1)); echo "  [FAIL] SHA256SUMS 自验失败"; fi
@@ -358,13 +568,89 @@ PY
   assert_rc "discard T2 → 0" 0
   assert_no_file "state 目录已删除" "$T/capstate/T2"
 else
-  echo "  [skip] dumpcap 不可用，跳过抓包用例（先跑 preflight.sh）"
+  echo "  [skip] 非 Linux 或 dumpcap 不可用，跳过真实抓包用例（先跑 preflight.sh）"
 fi
+gen "$T/archsrc" "$CVE"
+mkdir -p "$T/capstate/FAKE"
+cp "$T/archsrc/evidence/CVE-2026-900001.pcap" "$T/capstate/FAKE/capture.pcap"
+cat > "$T/capstate/FAKE/meta.json" <<'JSON'
+{"tag":"FAKE","filter":"tcp port 80","iface":"lo","started_at":"2026-01-01T00:00:00Z","stopped_at":"2026-01-01T00:00:01Z","nonce":"RV-ARCHIVE-NONCE"}
+JSON
+run env CAPTURE_STATE_DIR="$T/capstate" "$S/capture-pcap.sh" archive FAKE "$T/arch2/evidence/CVE-2026-900002.pcap"
+assert_rc "archive（状态目录预置）→ 0" 0
+if grep -q 'RV-ARCHIVE-NONCE' "$T/arch2/evidence/MAP.tsv" 2>/dev/null; then
+  PASS=$((PASS+1)); echo "  [ok]   MAP.tsv 记录 nonce"
+else
+  FAIL=$((FAIL+1)); echo "  [FAIL] MAP.tsv 未记录 nonce"
+fi
+
+# 端到端 mock 抓包（Linux；用 /proc 校验 dumpcap 进程名）：验证 repro-verify 一体化抓包 + nonce 绑定
+if [ "$(uname -s)" = "Linux" ]; then
+  MOCKCAP="$T/mockcap"; mkdir -p "$MOCKCAP"
+  cat > "$MOCKCAP/dumpcap" <<'SH'
+#!/bin/bash
+if [ "${1:-}" = "-D" ]; then echo "1. mock0"; exit 0; fi
+if [ "${1:-}" = "--version" ]; then echo "Dumpcap (Wireshark) 4.0.0 (mock)"; exit 0; fi
+out=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -w) out="${2:-}"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+echo "Capturing on 'mock0'"
+trap 'if [ -n "${MOCK_MKPCAP:-}" ]; then python3 "$MOCK_MKPCAP" "$out" "${MOCK_NONCE_FILE:-}"; fi; exit 0' INT TERM
+while :; do sleep 0.1; done
+SH
+  chmod +x "$MOCKCAP/dumpcap"
+  cat > "$T/mkpcappy" <<'PY'
+import struct, sys
+out = sys.argv[1]
+nonce = b""
+try:
+    nonce = open(sys.argv[2], "rb").read().strip()
+except Exception:
+    pass
+payload = nonce + b" mock-capture"
+with open(out, "wb") as f:
+    f.write(struct.pack("<IHHiIII", 0xa1b2c3d4, 2, 4, 0, 0, 65535, 1))
+    f.write(struct.pack("<IIII", 0, 0, len(payload), len(payload)))
+    f.write(payload)
+PY
+  gen "$T/rv_mockcap" "$CVE" -1 PASS
+  cat > "$T/rv_mockcap/poc/$LOW.py" <<'PY'
+import os
+nonce = os.environ.get("REPRO_NONCE", "")
+if nonce and os.environ.get("MOCK_NONCE_FILE"):
+    open(os.environ["MOCK_NONCE_FILE"], "w").write(nonce)
+print("REPRO_VERDICT: PASS mock capture ok")
+PY
+  rm -f "$T/nonce_written"
+  run env PATH="$MOCKCAP:$PATH" MOCK_MKPCAP="$T/mkpcappy" MOCK_NONCE_FILE="$T/nonce_written" \
+    "$S/repro-verify.sh" "$T/rv_mockcap/poc/$LOW.py" --cve "$CVE" --project "$T/rv_mockcap" \
+    --capture-port 23456 --max-secs 30 --update-manifest
+  assert_rc "repro-verify --capture-port（mock dumpcap）→ 0" 0
+  assert_out "输出 REPRO_VERIFY: PASS" "REPRO_VERIFY: PASS"
+  assert_file "capture 模式归档 pcap" "$T/rv_mockcap/evidence/CVE-2026-900001.pcap"
+  if python3 - "$T/rv_mockcap/MANIFEST.json" "$T/rv_mockcap/evidence/CVE-2026-900001.pcap" <<'PY'
+import json, sys
+m = json.load(open(sys.argv[1])); c = m["cves"][0]
+assert c["verdict"] == "PASS" and c.get("nonce"), c
+raw = open(sys.argv[2], "rb").read()
+assert c["nonce"].encode() in raw, "nonce not in pcap"
+PY
+  then PASS=$((PASS+1)); echo "  [ok]   capture 模式 manifest nonce 与 PCAP 绑定"
+  else FAIL=$((FAIL+1)); echo "  [FAIL] capture 模式 nonce 绑定异常"; fi
+else
+  echo "  [skip] 非 Linux，跳过 mock 抓包端到端用例"
+fi
+
 unset CAPTURE_STATE_DIR
 
-echo "== 6. clean-delivery / status =="
+echo "== 7. clean-delivery / status =="
 gen "$T/cl" "$CVE"
 mkdir -p "$T/cl/docker" "$T/cl/work"; echo "FROM scratch" > "$T/cl/docker/Dockerfile"; echo log > "$T/cl/work/build.log"
+printf 'SECRET=1\n' > "$T/cl/.env"
 run "$S/clean-delivery.sh" "$T/cl" --dry-run
 assert_rc "clean-delivery --dry-run → 0" 0
 assert_file "dry-run 不移动 docker/" "$T/cl/docker/Dockerfile"
@@ -375,8 +661,10 @@ assert_rc "clean-delivery 归档后门禁通过 → 0" 0
 assert_out "输出 CLEAN_DELIVERY: PASS" "CLEAN_DELIVERY: PASS"
 assert_no_file "docker/ 已移出项目" "$T/cl/docker"
 assert_no_file "work/ 已移出项目" "$T/cl/work"
+assert_no_file "隐藏 .env 已移出项目" "$T/cl/.env"
 assert_file "归档保留 docker/Dockerfile" "$T/cl_build/docker/Dockerfile"
 assert_file "归档保留 work/build.log" "$T/cl_build/work/build.log"
+assert_file "归档保留 .env" "$T/cl_build/.env"
 
 gen "$T/st_init" "$CVE"; rm "$T/st_init/MANIFEST.json"
 run "$S/status.sh" "$T/st_init"
@@ -397,8 +685,169 @@ assert_out "status 输出表格" "| CVE | 结论 |"
 if grep -q 'STATUS:BEGIN' "$T/st_init/README.md" 2>/dev/null; then PASS=$((PASS+1)); echo "  [ok]   README 写入 STATUS 区块"
 else FAIL=$((FAIL+1)); echo "  [FAIL] README 未写入 STATUS 区块"; fi
 
-echo "== 7. preflight 输出哨兵 =="
-run "$S/preflight.sh"
+gen "$T/st_bycve" "$CVE"; mkdir -p "$T/st_bycve/evidence/by-cve"
+mv "$T/st_bycve/evidence/CVE-2026-900001.pcap" "$T/st_bycve/evidence/by-cve/"
+mv "$T/st_bycve/evidence/SHA256SUMS" "$T/st_bycve/evidence/by-cve/"
+rm "$T/st_bycve/MANIFEST.json"
+run "$S/status.sh" "$T/st_bycve" --init
+assert_rc "status --init（by-cve）→ 0" 0
+if python3 - "$T/st_bycve/MANIFEST.json" <<'PY'
+import json, sys
+m = json.load(open(sys.argv[1]))
+c = m["cves"][0]
+assert c.get("pcap") == "evidence/by-cve/CVE-2026-900001.pcap", c
+PY
+then PASS=$((PASS+1)); echo "  [ok]   --init 递归识别 by-cve pcap"
+else FAIL=$((FAIL+1)); echo "  [FAIL] --init 未识别 by-cve pcap"; fi
+
+gen "$T/st_order" "$CVE"
+printf '<!-- STATUS:END -->\n<!-- STATUS:BEGIN -->\n' > "$T/st_order/README.md"
+run "$S/status.sh" "$T/st_order" --write-readme
+assert_rc "status --write-readme 标记顺序颠倒 → 0" 0
+if [ "$(grep -c 'STATUS:BEGIN' "$T/st_order/README.md")" -eq 1 ] && [ "$(grep -c 'STATUS:END' "$T/st_order/README.md")" -eq 1 ]; then
+  PASS=$((PASS+1)); echo "  [ok]   标记顺序颠倒后只保留一组 STATUS 区块"
+else
+  FAIL=$((FAIL+1)); echo "  [FAIL] 标记顺序颠倒后区块数量异常"
+fi
+
+echo "== 8. hooks guard（Bash 红线拦截） =="
+guard() { OUT=$(printf '%s' "$1" | python3 "$PLUGIN_ROOT/hooks/guard-bash.py" 2>&1); RC=$?; }
+guard '{"tool_name":"Bash","tool_input":{"command":"docker run --network host -it img"}}'
+assert_rc "--network host → 拦截(2)" 2
+guard '{"tool_name":"Bash","tool_input":{"command":"docker system prune -af"}}'
+assert_rc "docker prune → 拦截(2)" 2
+guard '{"tool_name":"Bash","tool_input":{"command":"sudo systemctl restart docker"}}'
+assert_rc "sudo → 拦截(2)" 2
+guard '{"tool_name":"Bash","tool_input":{"command":"iptables -F"}}'
+assert_rc "iptables → 拦截(2)" 2
+guard '{"tool_name":"Bash","tool_input":{"command":"tcpdump -i any port 80"}}'
+assert_rc "tcpdump → 拦截(2)" 2
+guard '{"tool_name":"Bash","tool_input":{"command":"CAPTURE_STATE_DIR=/tmp/x dumpcap -D"}}'
+assert_rc "抓包状态 /tmp → 拦截(2)" 2
+guard '{"tool_name":"Bash","tool_input":{"command":"docker ps && ip route show"}}'
+assert_rc "docker ps / ip route show → 放行(0)" 0
+
+echo "== 9. docker 脚本（mock / 用法） =="
+MOCKBIN="$T/mockbin"; mkdir -p "$MOCKBIN"
+cat > "$MOCKBIN/docker" <<'SH'
+#!/bin/bash
+case "${1:-}" in
+  run) exit 0 ;;
+  ps)
+    if [ "${2:-}" = "-a" ]; then
+      [ "${MOCK_PREEXIST:-0}" = "1" ] && printf 'app-name\n'
+    else
+      [ "${MOCK_RUNNING:-0}" = "1" ] && printf 'app-name\n'
+    fi
+    ;;
+  port) [ "${MOCK_RUNNING:-0}" = "1" ] && printf '80/tcp -> 0.0.0.0:32768\n'; true ;;
+  inspect) [ "${MOCK_RUNNING:-0}" = "1" ] && printf 'running\n' || printf 'exited\n' ;;
+  logs) printf 'boom: container exited\n' >&2 ;;
+  *) exit 0 ;;
+esac
+SH
+chmod +x "$MOCKBIN/docker"
+run env PATH="$MOCKBIN:$PATH" MOCK_RUNNING=0 "$S/run-app.sh" fakeimg app-name
+assert_rc "run-app 容器启动即退出 → 1" 1
+assert_out "run-app 输出 FAIL" "RUN_APP: FAIL"
+run env PATH="$MOCKBIN:$PATH" MOCK_RUNNING=1 "$S/run-app.sh" fakeimg app-name
+assert_rc "run-app 容器运行中 → 0" 0
+assert_out "run-app 输出 OK" "RUN_APP: OK"
+
+# verify-image 用 mock docker + mock curl
+MOCKV="$T/mockv"; mkdir -p "$MOCKV"; MVSTATE="$T/mockv-state"; mkdir -p "$MVSTATE"
+cat > "$MOCKV/docker" <<'SH'
+#!/bin/bash
+state="${MOCK_STATE:-/tmp/mockstate}"
+case "${1:-}" in
+  run)
+    shift; name=""
+    while [ $# -gt 0 ]; do
+      case "$1" in --name) name="$2"; shift 2 ;; *) shift ;; esac
+    done
+    [ -n "$name" ] && echo "$name" > "$state/name"
+    exit 0 ;;
+  ps) [ -f "$state/name" ] && cat "$state/name"; exit 0 ;;
+  port) echo "0.0.0.0:32768"; exit 0 ;;
+  logs) exit 0 ;;
+  rm) rm -f "$state/name"; exit 0 ;;
+  *) exit 0 ;;
+esac
+SH
+cat > "$MOCKV/curl" <<'SH'
+#!/bin/bash
+out=""; w=""; has_o=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; has_o=1; shift 2 ;;
+    -w) w="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+if [ "$has_o" = "1" ]; then
+  [ "$out" != "/dev/null" ] && printf '%s' "${MOCK_BODY:-}" > "$out"
+  [ -n "$w" ] && printf '%s' "${MOCK_CODE:-200}"
+  exit 0
+fi
+printf '%s' "${MOCK_BODY:-}"
+SH
+chmod +x "$MOCKV/docker" "$MOCKV/curl"
+run env PATH="$MOCKV:$PATH" MOCK_STATE="$MVSTATE" MOCK_CODE=200 MOCK_BODY="<html><title>OK</title>hello</html>" \
+  "$S/verify-image.sh" fakeimg --port 80 --expect-title hello --wait 3
+assert_rc "verify-image 200 + 关键字 → 0" 0
+assert_out "verify-image 输出 PASS" "VERIFY_IMAGE: PASS"
+rm -f "$MVSTATE/name"
+run env PATH="$MOCKV:$PATH" MOCK_STATE="$MVSTATE" MOCK_CODE=302 MOCK_BODY="redirect" \
+  "$S/verify-image.sh" fakeimg --path /admin --expect-code 302 --wait 3
+assert_rc "verify-image --expect-code 302 → 0" 0
+rm -f "$MVSTATE/name"
+run env PATH="$MOCKV:$PATH" MOCK_STATE="$MVSTATE" MOCK_CODE=500 MOCK_BODY="err" \
+  "$S/verify-image.sh" fakeimg --wait 3
+assert_rc "verify-image 500 期望 200 → 1" 1
+
+# export-image 用 mock docker（load 前后 ID 不同 = 不一致）
+MOCKE="$T/mocke"; mkdir -p "$MOCKE" "$T/payloaddir"
+echo payload > "$T/payloaddir/payload"
+cat > "$MOCKE/docker" <<'SH'
+#!/bin/bash
+if [ "${1:-}" = "image" ] && [ "${2:-}" = "inspect" ]; then
+  case "$*" in
+    *RepoTags*) echo "topsec/app:1.0" ;;
+    *".Id"*)
+      if [ -f "${MOCK_LOADED:-/nonexistent}" ]; then echo "${MOCK_ID2}"; else echo "${MOCK_ID1}"; fi ;;
+    *".Size"*) echo "1000" ;;
+    *) echo "" ;;
+  esac
+  exit 0
+fi
+if [ "${1:-}" = "save" ]; then
+  shift; out=""
+  while [ $# -gt 0 ]; do case "$1" in -o) out="$2"; shift 2 ;; *) shift ;; esac; done
+  [ -n "$out" ] || exit 1
+  tar -cf "$out" -C "$MOCK_PAYLOAD_DIR" payload
+  exit 0
+fi
+if [ "${1:-}" = "load" ]; then
+  [ -n "${MOCK_LOADED:-}" ] && touch "$MOCK_LOADED"
+  echo "Loaded image: topsec/app:1.0"
+  exit 0
+fi
+exit 0
+SH
+chmod +x "$MOCKE/docker"
+IDA="sha256:$(printf 'a%.0s' $(seq 1 64))"
+IDB="sha256:$(printf 'b%.0s' $(seq 1 64))"
+run env PATH="$MOCKE:$PATH" MOCK_LOADED="$T/loaded_1" MOCK_PAYLOAD_DIR="$T/payloaddir" \
+  MOCK_ID1="$IDA" MOCK_ID2="$IDB" "$S/export-image.sh" topsec/app:1.0 "$T/exportout" name
+assert_rc "export-image load 后镜像 ID 不一致 → 1" 1
+assert_out "报镜像 ID 不一致" "镜像 ID 不一致"
+run env PATH="$MOCKE:$PATH" MOCK_LOADED="$T/loaded_2" MOCK_PAYLOAD_DIR="$T/payloaddir" \
+  MOCK_ID1="$IDA" MOCK_ID2="$IDA" "$S/export-image.sh" topsec/app:1.0 "$T/exportout2" name
+assert_rc "export-image load 后镜像 ID 一致 → 0" 0
+assert_out "export-image 输出 PASS" "EXPORT_IMAGE: PASS"
+
+echo "== 10. preflight 输出哨兵 =="
+run "$S/preflight.sh" --profile image
 assert_out "preflight 打印哨兵" "PREFLIGHT:"
 
 echo

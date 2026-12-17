@@ -9,9 +9,9 @@
 - 一键验证方式（访问哪个 URL 应该看到什么）
 - **已知现象**（慢、报错但不影响功能）都要写清楚，别让使用者以为是坏的
 - 安全声明：默认口令弱，严禁暴露公网
-- **文档里不得出现 `topsec` 字面量**：镜像/tar 用占位符或自发现命令引用
-  （`docker load -i *.tar` + `docker images` 查镜像名），写法见
-  `references/delivery-naming.md`；交付前跑 `scripts/delivery-check.sh` 把关
+- **文档里不得出现 `forbidden_literals` 字面量**（默认 = 配置的 `image_prefix`，出厂 `topsec`）：
+  镜像/tar 用占位符或自发现命令引用（`docker load -i *.tar` + `docker images` 查镜像名），写法见
+  `references/delivery-naming.md`；前缀在 `config.json` 的 `image_prefix` 改；交付前跑 `scripts/delivery-check.sh` 把关
 - **非直觉的坑必须写。** 例：CmsEasy 后台登录用 AES-128-CBC，且 key/iv 与配置名
   是反的——不写这一条，对方拿默认口令会一直登录失败，然后来问你是不是镜像有问题。
 

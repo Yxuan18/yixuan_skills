@@ -49,17 +49,27 @@ if docker ps -a --format '{{.Names}}' | grep -qx "$NAME"; then
 fi
 
 echo "[run] 启动 $IMAGE  as  $NAME ..."
-if ! docker run -itdP --name "$NAME" "${EXTRA[@]}" "$IMAGE" >/dev/null; then
+if ! docker run -itdP --name "$NAME" ${EXTRA[@]+"${EXTRA[@]}"} "$IMAGE" >/dev/null; then
   err "✗ 启动失败"
   exit "$EX_FAIL"
 fi
 
 PORTS=""
 for _ in $(seq 1 10); do
+  if ! docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "$NAME"; then
+    break
+  fi
   PORTS=$(docker port "$NAME" 2>/dev/null || true)
   [ -n "$PORTS" ] && break
   sleep 1
 done
+if ! docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "$NAME"; then
+  status=$(docker inspect --format '{{.State.Status}}' "$NAME" 2>/dev/null || echo "unknown")
+  err "✗ 容器没有在运行（状态: ${status}），不是可用的复现环境: $NAME"
+  docker logs "$NAME" 2>&1 | tail -20 >&2 || true
+  echo "RUN_APP: FAIL name=$NAME status=$status"
+  exit "$EX_FAIL"
+fi
 
 echo
 echo "[run] 端口映射："

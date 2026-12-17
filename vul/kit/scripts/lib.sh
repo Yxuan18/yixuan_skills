@@ -14,6 +14,9 @@ EX_USAGE=2
 EX_ENV=3
 EX_UNVERIFIED=4
 
+VUL_LIB_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+VUL_PLUGIN_ROOT=$(cd "$VUL_LIB_DIR/../.." && pwd)
+
 err()  { printf '%s\n' "$*" >&2; }
 warn() { printf '⚠ %s\n' "$*" >&2; }
 note() { printf '%s\n' "$*"; }
@@ -24,7 +27,7 @@ require_cmd() {
   local missing=0 c
   for c in "$@"; do
     if ! have_cmd "$c"; then
-      err "✗ 缺少依赖命令: $c（先跑 scripts/preflight.sh 看环境）"
+      err "✗ 缺少依赖命令: ${c}（先跑 scripts/preflight.sh 看环境）"
       missing=1
     fi
   done
@@ -42,57 +45,36 @@ sha256_of() {
   sha256sum "$1" | awk '{print $1}'
 }
 
+file_size() {
+  wc -c < "$1" | tr -d '[:space:]'
+}
+
+realpath_m() {
+  python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$1"
+}
+
+# Single source of truth for supported ID formats (vul_common.py).
+ID_ERE='(CVE-[0-9]{4}-[0-9]{4,}|GHSA-[0-9a-z]{4}-[0-9a-z]{4}-[0-9a-z]{4}|VULN-[A-Za-z0-9][A-Za-z0-9_-]*)'
+if have_cmd python3; then
+  _vul_id_ere=$(python3 "$VUL_LIB_DIR/vul_common.py" id-ere 2>/dev/null || true)
+  [ -n "$_vul_id_ere" ] && ID_ERE="$_vul_id_ere"
+  unset _vul_id_ere
+fi
+
 # pcap_packets FILE -> print packet count on stdout.
-# Uses capinfos when available, then tshark, then a minimal built-in parser
-# (classic pcap + pcapng Enhanced Packet Blocks). Returns 1 if unparseable.
+# One implementation for all scripts (vul_common.py): capinfos, tshark, then a
+# built-in parser covering classic pcap and pcapng. Returns 1 if unparseable.
 pcap_packets() {
-  local f="$1" n
-  if have_cmd capinfos; then
-    n=$(capinfos -c "$f" 2>/dev/null | awk -F: '/^Number of packets:/{gsub(/[ \t]/,"",$2); print $2; found=1} END{if(!found) print ""}')
-    if [ -n "$n" ]; then printf '%s\n' "$n"; return 0; fi
-  fi
-  if have_cmd tshark; then
-    n=$(tshark -r "$f" -T fields -e frame.number 2>/dev/null | wc -l | tr -d ' ')
-    printf '%s\n' "$n"
-    return 0
-  fi
-  python3 - "$f" <<'PY' 2>/dev/null || return 1
-import struct, sys
-p = sys.argv[1]
-try:
-    b = open(p, "rb").read()
-except OSError:
-    sys.exit(1)
-if len(b) < 24:
-    sys.exit(1)
-m = b[:4]
-endian = None
-if m in (b"\xd4\xc3\xb2\xa1", b"\x4d\x3c\xb2\xa1"):
-    endian = "<"
-elif m in (b"\xa1\xb2\xc3\xd4", b"\xa1\xb2\x3c\x4d"):
-    endian = ">"
-if endian is None:
-    if m == b"\x0a\x0d\x0d\x0a":  # pcapng
-        i = 0
-        n = 0
-        while i + 12 <= len(b):
-            t, ln = struct.unpack("<II", b[i:i+8])
-            if ln < 12:
-                break
-            if t == 6:
-                n += 1
-            i += ln
-        print(n)
-        sys.exit(0)
-    sys.exit(1)
-off = 24
-n = 0
-while off + 16 <= len(b):
-    _, _, incl, _ = struct.unpack(endian + "IIII", b[off:off+16])
-    if off + 16 + incl > len(b):
-        break
-    off += 16 + incl
-    n += 1
-print(n)
-PY
+  have_cmd python3 || return 1
+  python3 "$VUL_LIB_DIR/vul_common.py" pcap-packets "$1" 2>/dev/null
+}
+
+# Configuration accessors (vul_config.py). These honour plugin config.json,
+# user config and $VUL_CONFIG; see kit/references/config.md.
+vul_config_get() {
+  python3 "$VUL_LIB_DIR/vul_config.py" get "$1"
+}
+
+vul_forbidden_literals() {
+  python3 "$VUL_LIB_DIR/vul_config.py" forbidden
 }

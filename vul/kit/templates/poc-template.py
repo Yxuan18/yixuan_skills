@@ -11,10 +11,13 @@
   3. 断言必须作用在证据上（body / 响应字节 / 状态翻转 / 崩溃），不能只看 HTTP 200
   4. 有对照组：没有触发输入时应当不触发 / 被拒
   5. 默认禁用 HTTP 代理，避免宿主 http_proxy 劫持本地或靶机流量
-  6. 不要在 PoC 与输出里写 topsec（交付件禁止该字面量）
+  6. 必须把环境变量 REPRO_NONCE 带进请求（HTTP 自动加 X-Repro-Nonce 头；原始 TCP
+     把 nonce_bytes() 放进 payload），repro-verify 会用它在 PCAP 里核对本次运行
+  7. 不要在 PoC 与输出里写脱敏字面量（默认是 image_prefix，如 topsec）
 """
 import argparse
 import json
+import os
 import socket
 import sys
 import traceback
@@ -22,12 +25,23 @@ import urllib.error
 import urllib.request
 
 
+def nonce():
+    """本次验证运行的 nonce（由 repro-verify.sh / capture-pcap.sh 通过环境变量给出）。"""
+    return os.environ.get("REPRO_NONCE", "").strip()
+
+
+def nonce_bytes():
+    return nonce().encode("utf-8")
+
+
 def http_request(url, method="GET", headers=None, data=None, timeout=10):
-    """返回 (status, body_text)。不抛异常，方便断言；强制不走代理。"""
+    """返回 (status, body_text)。不抛异常，方便断言；强制不走代理，并自动带 nonce 头。"""
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     req = urllib.request.Request(url, method=method, data=data)
     for k, v in (headers or {}).items():
         req.add_header(k, v)
+    if nonce() and not any(k.lower() == "x-repro-nonce" for k in (headers or {})):
+        req.add_header("X-Repro-Nonce", nonce())
     try:
         with opener.open(req, timeout=timeout) as resp:
             return resp.status, resp.read().decode("utf-8", "replace")

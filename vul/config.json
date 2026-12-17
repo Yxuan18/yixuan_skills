@@ -1,0 +1,18 @@
+{
+  "image_prefix": "topsec",
+  "forbidden_literals": [],
+  "registry_mirror": "docker.1ms.run",
+  "proxy": {
+    "probe_url": "https://www.google.com",
+    "probe_proxy": "http://127.0.0.1:7890"
+  },
+  "agent": {
+    "max_subagents": 5,
+    "instructions": [
+      "You may launch up to 5 sub-agents, depending on the nature of the task."
+    ]
+  },
+  "capture": {
+    "default_max_secs": 300
+  }
+}

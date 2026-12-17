@@ -36,30 +36,18 @@ done
 ROOT_ABS=$(cd "$ROOT" && pwd)
 require_cmd python3 || exit "$EX_ENV"
 
-python3 - "$ROOT_ABS" "$WRITE" "$INIT" "$FORCE" <<'PY'
-import hashlib, json, os, re, shutil, subprocess, sys
+python3 - "$ROOT_ABS" "$WRITE" "$INIT" "$FORCE" "$SELF_DIR" <<'PY'
+import json, os, re, sys
 
 root = sys.argv[1]
 write = sys.argv[2] == "1"
 init = sys.argv[3] == "1"
 force = sys.argv[4] == "1"
+scripts_dir = sys.argv[5]
+sys.path.insert(0, scripts_dir)
+from vul_common import ID_RE, sha256_file, pcap_packets
+
 mp = os.path.join(root, "MANIFEST.json")
-ID_RE = re.compile(r"(CVE-\d{4}-\d{4,}|GHSA-[0-9a-z]{4}-[0-9a-z]{4}-[0-9a-z]{4}|VULN-[A-Za-z0-9][A-Za-z0-9_-]*)", re.I)
-
-def sha(p):
-    h = hashlib.sha256()
-    with open(p, "rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-def packets(p):
-    if shutil.which("capinfos"):
-        r = subprocess.run(["capinfos", "-c", p], capture_output=True, text=True)
-        m = re.search(r"Number of packets:\s*(\d+)", r.stdout)
-        if m:
-            return int(m.group(1))
-    return None
 
 if init:
     if os.path.exists(mp) and not force:
@@ -68,53 +56,62 @@ if init:
     ids = {}
     def add(idv, rel):
         ids.setdefault(idv.upper(), {"id": idv, "rels": []})["rels"].append(rel)
-    for sub in ("poc", "evidence"):
+    def scan_dir(sub):
         d = os.path.join(root, sub)
-        if os.path.isdir(d):
-            for fn in sorted(os.listdir(d)):
+        if not os.path.isdir(d):
+            return
+        for dirpath, dirnames, filenames in os.walk(d):
+            dirnames[:] = sorted(x for x in dirnames if x not in (".git", "__pycache__"))
+            for fn in sorted(filenames):
+                rel = os.path.relpath(os.path.join(dirpath, fn), root).replace(os.sep, "/")
                 for mm in ID_RE.finditer(fn):
-                    add(mm.group(0), f"{sub}/{fn}")
+                    add(mm.group(0), rel)
+    for sub in ("poc", "evidence"):
+        scan_dir(sub)
     for fn in sorted(os.listdir(root)):
         if fn.endswith(".md"):
             for mm in ID_RE.finditer(fn):
                 add(mm.group(0), fn)
-    for sub in ("docs", "report", "reports"):
-        d = os.path.join(root, sub)
-        if os.path.isdir(d):
-            for dp, _, fns in os.walk(d):
-                for fn in sorted(fns):
-                    for mm in ID_RE.finditer(fn):
-                        add(mm.group(0), os.path.relpath(os.path.join(dp, fn), root).replace(os.sep, "/"))
+    for sub in ("docs", "report", "reports", "analysis"):
+        scan_dir(sub)
     cves = []
     for key in sorted(ids):
         rec = ids[key]
         cid = rec["id"]
         entry = {
             "id": cid,
+            "title": "待核实（骨架自动生成，请改写为漏洞标题）",
             "verdict": "UNVERIFIED",
             "evidence": "待核实（骨架自动生成，请改写为实际证据）",
         }
-        for rel in rec["rels"]:
+        for rel in sorted(rec["rels"]):
             low = rel.lower()
-            if low.startswith("poc/") and low.endswith(".py"):
+            if low.startswith("poc/") and low.endswith(".py") and "poc" not in entry:
                 entry["poc"] = rel
-            elif low.endswith(".pcap"):
+            elif low.endswith(".pcap") and "pcap" not in entry:
                 entry["pcap"] = rel
                 p = os.path.join(root, rel)
                 if os.path.isfile(p):
-                    entry["pcap_sha256"] = sha(p)
-                    n = packets(p)
+                    entry["pcap_sha256"] = sha256_file(p)
+                    n = pcap_packets(p)
                     if n:
                         entry["pcap_packets"] = n
-            elif rel.endswith(".md"):
+            elif rel.endswith(".md") and "report" not in entry:
                 entry["report"] = rel
         cves.append(entry)
-    m = {"schema": 1, "software": "", "version": "", "cves": cves}
+    m = {
+        "schema": 1,
+        "software": "",
+        "version": "",
+        "image": {"tag": "", "digest": ""},
+        "cves": cves,
+    }
     with open(mp, "w", encoding="utf-8") as f:
         json.dump(m, f, ensure_ascii=False, indent=2)
         f.write("\n")
     print(f"已生成骨架 {mp}（{len(cves)} 条，全部 UNVERIFIED）。")
-    print("请逐条核实并改写 verdict / evidence（PASS 还必须登记 pcap_sha256 与 pcap_packets）。")
+    print("请补齐 software/version/image.tag/image.digest，并逐条核实改写 title/verdict/evidence"
+          "（PASS 还必须登记 pcap_sha256、pcap_packets 与 nonce）。")
     sys.exit(0)
 
 if not os.path.isfile(mp):
@@ -157,13 +154,19 @@ print(summary)
 if write:
     rp = os.path.join(root, "README.md")
     block = "<!-- STATUS:BEGIN -->\n" + table + "\n\n" + summary + "\n<!-- STATUS:END -->"
+    begin = "<!-- STATUS:BEGIN -->"
+    end = "<!-- STATUS:END -->"
     if os.path.isfile(rp):
         text = open(rp, encoding="utf-8").read()
-        if "<!-- STATUS:BEGIN -->" in text and "<!-- STATUS:END -->" in text:
-            a = text.index("<!-- STATUS:BEGIN -->")
-            b = text.index("<!-- STATUS:END -->") + len("<!-- STATUS:END -->")
-            text = text[:a] + block + text[b:]
+        a = text.find(begin)
+        b = text.find(end, a + len(begin)) if a != -1 else -1
+        if a != -1 and b != -1:
+            text = text[:a] + block + text[b + len(end):]
         else:
+            # 标记残缺或顺序颠倒：清掉孤立标记行再追加，避免重复/损坏区块
+            if a != -1 or end in text:
+                lines = [ln for ln in text.splitlines() if ln.strip() not in (begin, end)]
+                text = "\n".join(lines)
             text = text.rstrip() + "\n\n## 复现状态（自动生成）\n\n" + block + "\n"
     else:
         title = "{} {}".format(m.get("software", "") or "交付", m.get("version", "")).strip()

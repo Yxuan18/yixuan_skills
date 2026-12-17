@@ -34,11 +34,15 @@ if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
 fi
 
 echo "═══ 镜像总大小 ═══"
-docker images --format '{{.Repository}}:{{.Tag}}  {{.Size}}' | grep -F "$(echo "$IMAGE" | cut -d: -f1)" || true
+REPO_TAG=$(docker image inspect "$IMAGE" --format '{{index .RepoTags 0}}' 2>/dev/null || true)
+if [ -n "$REPO_TAG" ]; then
+  docker images --format '{{.Repository}}:{{.Tag}}	{{.Size}}' 2>/dev/null \
+    | awk -F'\t' -v img="$REPO_TAG" '$1==img {print $1"  "$2}' || true
+fi
 docker image inspect "$IMAGE" --format 'Size: {{.Size}} bytes' 2>/dev/null || true
 
 echo
-echo "═══ 按大小排序的层（前 $TOPN）═══"
+echo "═══ 按大小排序的层（前 ${TOPN}）═══"
 docker history "$IMAGE" --format '{{.Size}}\t{{.CreatedBy}}' 2>/dev/null \
     | sort -rh \
     | head -"$TOPN" \
@@ -46,9 +50,9 @@ docker history "$IMAGE" --format '{{.Size}}\t{{.CreatedBy}}' 2>/dev/null \
     | nl -w2 -s'. '
 
 echo
-echo "═══ 路径 $TARGET 下的目录占用（前 $TOPN）═══"
+echo "═══ 路径 $TARGET 下的目录占用（前 ${TOPN}）═══"
 docker run --rm --entrypoint sh "$IMAGE" -c \
-    "du -sh ${TARGET}* 2>/dev/null | sort -rh | head -${TOPN}" 2>/dev/null || \
+    'du -sh "$1"* 2>/dev/null | sort -rh | head -n "$2"' sh "$TARGET" "$TOPN" 2>/dev/null || \
     echo "  (镜像内无 sh 或无权限，跳过)"
 
 echo

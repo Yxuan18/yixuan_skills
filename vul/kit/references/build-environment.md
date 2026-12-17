@@ -1,7 +1,9 @@
 # 构建环境约束（原开发机实测；其他机器以 preflight 为准）
 
-> 最后核对：2026-12-16（原开发机）。换机器后先跑 `"$KIT/scripts/preflight.sh"`，以实际输出为准；
-> 本文件解释每个约束的原因与做法，具体代理地址/镜像加速器/权限按新机器情况调整。
+> 最后核对：2026-12-16（原开发机）。换机器后先跑 `"$KIT/scripts/preflight.sh"`（image 流程用
+> `--profile image`，复现用 `--profile repro`），以实际输出为准；本文件解释每个约束的原因与做法。
+> 镜像加速器、探活代理地址已参数化到 `config.json`：`registry_mirror`、`proxy.probe_proxy`、
+> `proxy.probe_url`（见 `references/config.md`），换机器改配置即可，不要改本文件。
 >
 > **支持平台**：Linux（x86_64/arm64）+ Docker Engine。抓包流程依赖 Linux 的 dumpcap 权限、
 > `/proc`、`/dev/tcp` 与 GNU coreutils/findutils/grep（bash >= 4.4、python3 >= 3.8）。
@@ -14,9 +16,9 @@
 
 | 现象 | 做法 |
 |---|---|
-| Docker Hub 直连不通 | 拉镜像用加速器 `docker.1ms.run/library/<image>`（实测稳定）；`docker.1panel.live` 时好时坏；`docker.m.daocloud.io` 常失败 |
+| Docker Hub 直连不通 | 拉镜像用加速器 `<registry_mirror>/library/<image>`（config 默认 `docker.1ms.run`，实测稳定）；`docker.1panel.live` 时好时坏；`docker.m.daocloud.io` 常失败 |
 | 宿主机映射端口被劫持 | 访问 `127.0.0.1:<映射端口>` **必须加 `--noproxy '*'`**，否则请求走全局代理，表现是 curl 卡死数十秒后超时 |
-| 需要外网时先探活 | `curl -x http://127.0.0.1:7890 -s -o /dev/null -w '%{http_code}' https://www.google.com`，期望 302/200 |
+| 需要外网时先探活 | `curl -x <proxy.probe_proxy> -s -o /dev/null -w '%{http_code}' <proxy.probe_url>`，期望 302/200（默认 7890 / google） |
 | 容器内 `npm install` 挂住 | 宿主机代理环境变量被带进容器会拖死 npm。用 `env -u https_proxy -u http_proxy -u HTTPS_PROXY -u HTTP_PROXY npm i … --registry=https://registry.npmjs.org`（实测从卡死变 6 秒） |
 
 **docker daemon 本身不走这个代理**，拉镜像只能靠加速器，设 `http_proxy` 对它无效。

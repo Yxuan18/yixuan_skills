@@ -1,10 +1,11 @@
 #!/bin/bash
 # usage: verify-image.sh <image> [--port 80] [--path /] [--expect-title X]
-#           [--path2 /admin] [--expect-title2 Y] [--probe http|tcp]
-#           [--wait 40] [--keep] [--strict-logs] [--help]
+#           [--expect-code N] [--path2 /admin] [--expect-title2 Y] [--expect-code2 N]
+#           [--probe http|tcp] [--wait 40] [--keep] [--strict-logs] [--help]
 #
 # 起临时容器 → 轮询就绪（最多 --wait 秒，不是固定 sleep）→ 断言服务可用 → 清理容器。
-#   --probe http（默认）：HTTP 200 + 可选关键字；--probe tcp：仅断言 TCP 可连接（RTSP/自定义端口）。
+#   --probe http（默认）：期望状态码（默认 200，可用 --expect-code/--expect-code2 改成 301/302/401 等）
+#                          + 可选关键字（--expect-title 是 body 关键字，不限于 <title>）；--probe tcp：仅断言 TCP 可连接。
 #   --port 是容器内端口（默认 80），宿主端口从 docker port 现查。
 #   访问宿主机端口一律加 --noproxy '*'（否则被全局代理劫持）。
 #   日志里的失败信号默认只警告；--strict-logs 才判失败。
@@ -32,6 +33,8 @@ PATH1="/"
 PATH2=""
 TITLE1=""
 TITLE2=""
+CODE1=200
+CODE2=200
 PROBE="http"
 WAIT=40
 KEEP=0
@@ -42,8 +45,10 @@ while [ $# -gt 0 ]; do
     --port)          PORT_IN="${2:-}"; shift 2 ;;
     --path)          PATH1="${2:-}"; shift 2 ;;
     --expect-title)  TITLE1="${2:-}"; shift 2 ;;
+    --expect-code)   CODE1="${2:-}"; shift 2 ;;
     --path2)         PATH2="${2:-}"; shift 2 ;;
     --expect-title2) TITLE2="${2:-}"; shift 2 ;;
+    --expect-code2)  CODE2="${2:-}"; shift 2 ;;
     --probe)         PROBE="${2:-}"; shift 2 ;;
     --wait)          WAIT="${2:-}"; shift 2 ;;
     --keep)          KEEP=1; shift ;;
@@ -57,6 +62,8 @@ done
 case "$PROBE" in http|tcp) ;; *) err "--probe 必须是 http 或 tcp"; exit "$EX_USAGE" ;; esac
 case "$WAIT" in ''|*[!0-9]*) err "--wait 必须是非负整数"; exit "$EX_USAGE" ;; esac
 case "$PORT_IN" in ''|*[!0-9]*) err "--port 必须是数字"; exit "$EX_USAGE" ;; esac
+case "$CODE1" in [1-5][0-9][0-9]) ;; *) err "--expect-code 必须是 3 位 HTTP 状态码: $CODE1"; exit "$EX_USAGE" ;; esac
+case "$CODE2" in [1-5][0-9][0-9]) ;; *) err "--expect-code2 必须是 3 位 HTTP 状态码: $CODE2"; exit "$EX_USAGE" ;; esac
 
 require_cmd docker || exit "$EX_ENV"
 if [ "$PROBE" = "http" ]; then require_cmd curl || exit "$EX_ENV"; fi
@@ -66,7 +73,7 @@ FAIL=0
 
 cleanup() {
   if [ "$KEEP" -eq 1 ]; then
-    echo "[verify] 容器保留: $CNAME（清理: docker rm -f $CNAME）"
+    echo "[verify] 容器保留: ${CNAME}（清理: docker rm -f ${CNAME}）"
     return
   fi
   docker rm -f "$CNAME" >/dev/null 2>&1 || true
@@ -82,9 +89,11 @@ fi
 
 PATHS=("$PATH1")
 EXPECTS=("$TITLE1")
+CODES=("$CODE1")
 if [ -n "$PATH2" ]; then
   PATHS+=("$PATH2")
   EXPECTS+=("$TITLE2")
+  CODES+=("$CODE2")
 fi
 
 container_alive() { docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "$CNAME"; }
@@ -103,7 +112,7 @@ probe_once() {
   for i in "${!PATHS[@]}"; do
     code=$(curl --noproxy '*' -sS -m 5 -o /dev/null -w '%{http_code}' \
              "http://127.0.0.1:${HOSTPORT}${PATHS[$i]}" 2>/dev/null) || return 1
-    [ "$code" = "200" ] || return 1
+    [ "$code" = "${CODES[$i]}" ] || return 1
     if [ -n "${EXPECTS[$i]}" ]; then
       curl --noproxy '*' -sS -m 5 "http://127.0.0.1:${HOSTPORT}${PATHS[$i]}" 2>/dev/null \
         | grep -qF "${EXPECTS[$i]}" || return 1
@@ -112,7 +121,7 @@ probe_once() {
   return 0
 }
 
-echo "[verify] 等待就绪（最多 ${WAIT}s，probe=$PROBE，容器端口 $PORT_IN）..."
+echo "[verify] 等待就绪（最多 ${WAIT}s，probe=${PROBE}，容器端口 ${PORT_IN}）..."
 deadline=$(( $(date +%s) + WAIT ))
 ready=0
 while :; do
@@ -149,26 +158,26 @@ if [ "$PROBE" = "tcp" ]; then
   echo "[verify] TCP 127.0.0.1:${HOSTPORT} -> 可连接"
 else
   check() {
-    local path="$1" expect="$2" label="$3"
+    local path="$1" expect="$2" label="$3" want="$4"
     local url="http://127.0.0.1:${HOSTPORT}${path}"
     local body code size title
     body=$(mktemp)
     code=$(curl --noproxy '*' -sS -m 30 -o "$body" -w '%{http_code}' "$url" 2>/dev/null)
     size=$(wc -c < "$body" | tr -d ' ')
     title=$(sed -n 's:.*<title>\(.*\)</title>.*:\1:p' "$body" 2>/dev/null | head -1 || true)
-    echo "[verify] $label  $path -> HTTP $code  ${size}B  标题: ${title:-<无>}"
-    if [ "$code" != "200" ]; then
-      echo "[verify]   ✗ 期望 200" >&2
+    echo "[verify] $label  $path -> HTTP $code  ${size}B  标题: ${title:-<无>}（期望 ${want}）"
+    if [ "$code" != "$want" ]; then
+      echo "[verify]   ✗ 期望 $want" >&2
       head -c 300 "$body" >&2; echo >&2
       FAIL=1
     elif [ -n "$expect" ] && ! grep -qF "$expect" "$body"; then
-      echo "[verify]   ✗ 页面里找不到预期关键字: $expect" >&2
+      echo "[verify]   ✗ 页面里找不到预期关键字（body）: $expect" >&2
       FAIL=1
     fi
     rm -f "$body"
   }
-  check "$PATH1" "$TITLE1" "首页"
-  [ -n "$PATH2" ] && check "$PATH2" "$TITLE2" "路径2"
+  check "$PATH1" "$TITLE1" "首页" "$CODE1"
+  [ -n "$PATH2" ] && check "$PATH2" "$TITLE2" "路径2" "$CODE2"
 fi
 
 LOG_FAIL=$(docker logs "$CNAME" 2>&1 \

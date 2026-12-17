@@ -4,7 +4,7 @@
   "version": "<版本>",
   "image": {
     "tag": "<标签>",
-    "digest": "sha256:<镜像 digest，不含受限命名空间>"
+    "digest": "sha256:<64 位小写 hex；docker image inspect --format '{{.Id}}' 或 RepoDigests>"
   },
   "cves": [
     {
@@ -16,6 +16,7 @@
       "pcap": "evidence/CVE-2026-000000.pcap",
       "pcap_sha256": "<64 位 hex>",
       "pcap_packets": 1,
+      "nonce": "<8-128 位 [A-Za-z0-9._-]；repro-verify 生成并写入，PCAP 必须包含它>",
       "report": "REPORT-CVE-2026-000000.md",
       "verified_at": "2026-01-01T00:00:00Z"
     }

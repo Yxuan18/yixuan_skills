@@ -11,23 +11,34 @@ $KIT/                         # 本目录
 ├── playbooks/
 │   ├── image-build.md        # 镜像构建 → 验证 → 导出
 │   └── vuln-reproduce.md     # 起环境 → 抓包 → PoC → 验证 → 报告 → 门禁
-├── references/               # 按需展开的细则（命名、环境、瘦身、LAMP、CLI 安装、README）
+├── references/               # 按需展开的细则（config、命名、环境、瘦身、LAMP、CLI 安装、README）
 ├── scripts/                  # 全部可执行脚本（统一退出码 + 稳定哨兵，见 WORKFLOW §3）
+│   ├── lib.sh                # bash 公共函数（ID_ERE、pcap_packets、config 访问）
+│   ├── vul_common.py         # 唯一实现：ID 正则 / pcap(pcapng) 解析 / SHA256SUMS / nonce
+│   ├── vul_config.py         # 配置合并与读取（config.json + 用户配置 + $VUL_CONFIG）
+│   └── config.sh             # 配置查看入口
 ├── templates/                # poc-template.py / REPORT-CVE.md / MANIFEST.json
 └── tests/run-tests.sh        # 对脚本与门禁的回归测试（含对抗性用例）
 ```
 
+插件根另有 `config.json`（默认配置）、`hooks/hooks.json` + `hooks/guard-bash.py`（Bash 红线护栏）。
+
 ## 快速自检与测试
 
 ```bash
-bash "$KIT/scripts/preflight.sh"     # 末行 PREFLIGHT: PASS
-bash "$KIT/tests/run-tests.sh"       # 末行 TESTS: PASS n/n
+bash "$KIT/scripts/preflight.sh" --profile image   # 构建流程；复现流程用 --profile repro
+bash "$KIT/scripts/config.sh" show                 # 当前生效配置
+bash "$KIT/tests/run-tests.sh"                     # 末行 TESTS: PASS n/n
 ```
 
 ## 维护
 
 - 改规则：只改 `WORKFLOW.md`；细则改 `references/`；不要在 playbook 里复制一套冲突规则。
 - 改脚本：保持统一退出码（0/1/2/3/4）与末行哨兵；改完必须跑 `tests/run-tests.sh`。
+- ID 正则、pcap 解析、SHA256SUMS 解析只在 `vul_common.py` 维护；bash 从 `lib.sh` 的 `$ID_ERE`
+  与 `pcap_packets` 取用，不要再在各脚本里复制一份。
+- 机器相关事实走 `config.json`（`image_prefix`/`registry_mirror`/`proxy` 等），不要写死进脚本或 playbook；
+  见 `references/config.md`。
 - 文档里的相对路径（`scripts/...` 等）一律相对 `$KIT`；跨目录引用用 `${CLAUDE_PLUGIN_ROOT}`。
 - 不要在 kit 里写机器相关的绝对路径（用 `$HOME`、`$XDG_CACHE_HOME`、`mktemp`）；
   原开发机上的环境事实见 `references/build-environment.md`，换机器以 `preflight.sh` 实测为准。

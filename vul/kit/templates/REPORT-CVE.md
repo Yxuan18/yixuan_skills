@@ -43,6 +43,7 @@
 ### 5.1 PCAP
 
 - 文件、帧数、字节数、sha256
+- 本次运行 nonce（见 `MANIFEST.json` 的 `nonce` 字段；PCAP 里可检索到它，证明抓包来自本次 PoC 运行）
 - 逐流/逐帧摘要（tshark 可复核）
 
 ### 5.2 关键响应 / 日志

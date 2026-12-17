@@ -2,7 +2,8 @@
 # usage: clean-delivery.sh <project-root> [--archive DIR] [--dry-run] [--force] [--help]
 #
 # 把交付目录里的非交付物「移动」到归档目录（默认 sibling：<project>_build），不删除、可逆。
-# 只保留：poc/ evidence/ docs/ report/ reports/ analysis/、顶层 *.md、SHA256SUMS、MANIFEST.json、隐藏项。
+# 只保留：poc/ evidence/ docs/ report/ reports/ analysis/、顶层 *.md、SHA256SUMS、MANIFEST.json。
+# 隐藏项（.git/.env/.DS_Store 等）也要移出归档，不留在交付目录。
 # 结束后自动运行 delivery-check.sh，退出码与门禁一致（0 PASS / 1 FAIL）。
 # 同名归档冲突默认报错；--force 时先把旧归档改名为 <name>.old.<ts> 再移入。
 #
@@ -44,7 +45,7 @@ esac
 if [ -z "$ARCHIVE" ]; then
   ARCHIVE="$(dirname "$ROOT_ABS")/${ROOT_BASE}_build"
 fi
-ARCHIVE_ABS=$(realpath -m "$ARCHIVE")
+ARCHIVE_ABS=$(realpath_m "$ARCHIVE")
 case "$ARCHIVE_ABS" in
   "$ROOT_ABS"|"$ROOT_ABS"/*) err "✗ 归档目录不能放在项目目录内（否则又变成交付残留）: $ARCHIVE"; exit "$EX_USAGE" ;;
 esac
@@ -54,7 +55,6 @@ is_allowed() {
   case "$e" in
     poc|evidence|docs|report|reports|analysis) return 0 ;;
     *.md|SHA256SUMS|MANIFEST.json) return 0 ;;
-    .*) return 0 ;;
   esac
   return 1
 }
@@ -77,7 +77,7 @@ while IFS= read -r e; do
         exit "$EX_FAIL"
       fi
     else
-      err "✗ 归档目标已存在: $ARCHIVE/$e（--force 先备份旧归档再覆盖）"
+      err "✗ 归档目标已存在: $ARCHIVE/${e}（--force 先备份旧归档再覆盖）"
       conflicts=$((conflicts + 1))
       continue
     fi
@@ -89,7 +89,7 @@ while IFS= read -r e; do
   fi
   echo "  已归档: $e -> $ARCHIVE/$e"
   moved=$((moved + 1))
-done < <(find "$ROOT_ABS" -mindepth 1 -maxdepth 1 -printf '%f\n' 2>/dev/null | sort)
+done < <(find "$ROOT_ABS" -mindepth 1 -maxdepth 1 -print 2>/dev/null | sed 's|^.*/||' | sort)
 
 if [ "$conflicts" -ne 0 ]; then
   err "✗ 有 $conflicts 项因归档冲突未移动；处理后重跑"
@@ -98,7 +98,7 @@ if [ "$conflicts" -ne 0 ]; then
 fi
 
 if [ "$DRY" -eq 1 ]; then
-  echo "[clean] dry-run：将移动 $moved 项到 $ARCHIVE（未执行）"
+  echo "[clean] dry-run：将移动 $moved 项到 ${ARCHIVE}（未执行）"
   echo "CLEAN_DELIVERY: PASS (dry-run)"
   exit "$EX_OK"
 fi
