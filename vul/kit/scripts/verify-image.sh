@@ -70,8 +70,10 @@ if [ "$PROBE" = "http" ]; then require_cmd curl || exit "$EX_ENV"; fi
 
 CNAME="verify-$$-$(date +%s)"
 FAIL=0
+PROBE_BODY=$(mktemp)
 
 cleanup() {
+  rm -f "${PROBE_BODY:-}" 2>/dev/null || true
   if [ "$KEEP" -eq 1 ]; then
     echo "[verify] 容器保留: ${CNAME}（清理: docker rm -f ${CNAME}）"
     return
@@ -110,12 +112,11 @@ probe_once() {
   fi
   local i code
   for i in "${!PATHS[@]}"; do
-    code=$(curl --noproxy '*' -sS -m 5 -o /dev/null -w '%{http_code}' \
+    code=$(curl --noproxy '*' -sS -m 5 -o "$PROBE_BODY" -w '%{http_code}' \
              "http://127.0.0.1:${HOSTPORT}${PATHS[$i]}" 2>/dev/null) || return 1
     [ "$code" = "${CODES[$i]}" ] || return 1
     if [ -n "${EXPECTS[$i]}" ]; then
-      curl --noproxy '*' -sS -m 5 "http://127.0.0.1:${HOSTPORT}${PATHS[$i]}" 2>/dev/null \
-        | grep -qF "${EXPECTS[$i]}" || return 1
+      grep -qF "${EXPECTS[$i]}" "$PROBE_BODY" || return 1
     fi
   done
   return 0
@@ -133,7 +134,7 @@ while :; do
   fi
   if probe_once; then ready=1; break; fi
   if [ "$(date +%s)" -ge "$deadline" ]; then break; fi
-  sleep 1
+  sleep 0.1
 done
 
 if [ "$ready" -ne 1 ]; then

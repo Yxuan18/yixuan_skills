@@ -50,8 +50,8 @@ bash "$KIT/scripts/preflight.sh" --profile image   # 末行应为 PREFLIGHT: PAS
 "$KIT/scripts/export-image.sh" <image> "$HOME" <image_prefix>-<应用>-<版本>
 ```
 
-- 产出 `<image_prefix>-<应用>-<版本>.tar` + `.tar.sha256`；脚本自检 `sha256sum -c`、`tar -tf`、
-  `docker load` 回环并核对镜像 ID 一致。
+- 产出 `<image_prefix>-<应用>-<版本>.tar` + `.tar.sha256`；`docker save` 流式写 tar 的同时计算
+  sha256（不再回读做 `sha256sum -c`），随后 `docker load` 回环验证 tar/镜像并核对镜像 ID 一致。
 - 汇报给用户：镜像名、镜像 digest（`docker image inspect --format '{{.Id}}'`，填进 MANIFEST.image.digest）、
   最终体积、tar 路径与 sha256、验证时实测 HTTP 状态码/端口/标题。
 

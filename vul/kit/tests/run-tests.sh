@@ -8,6 +8,7 @@
 #       nvd-search 扩展检索（fixture 离线：筛选/优先级/上限/降级/幂等/文档）。
 # 末行：TESTS: PASS n/n 或 TESTS: FAIL
 set -uo pipefail
+export PYTHONDONTWRITEBYTECODE=1
 SELF_DIR=$(cd "$(dirname "$0")" && pwd)
 KIT_DIR=$(cd "$SELF_DIR/.." && pwd)
 PLUGIN_ROOT=$(cd "$KIT_DIR/.." && pwd)
@@ -200,7 +201,10 @@ for f in "$S"/*.sh "$KIT_DIR/tests/run-tests.sh" "$PLUGIN_ROOT/hooks/guard-bash.
     FAIL=$((FAIL+1)); echo "  [FAIL] 语法检查 $(basename "$f")"
   fi
 done
-for py in "$S"/vul_common.py "$S"/vul_config.py "$S"/nvd_search.py "$S"/../templates/poc-template.py "$PLUGIN_ROOT/hooks/guard-bash.py"; do
+for py in "$S"/vul_common.py "$S"/vul_config.py "$S"/vulctl.py \
+          "$S"/nvd_cache.py "$S"/nvd_http.py "$S"/nvd_parse.py \
+          "$S"/nvd_policy.py "$S"/nvd_output.py "$S"/nvd_search.py \
+          "$SELF_DIR"/test_core.py "$S"/../templates/poc-template.py "$PLUGIN_ROOT/hooks/guard-bash.py"; do
   if python3 -c 'import sys; compile(open(sys.argv[1]).read(), sys.argv[1], "exec")' "$py" 2>/dev/null; then
     PASS=$((PASS+1)); echo "  [ok]   python 语法 $(basename "$py")"
   else
@@ -219,6 +223,11 @@ run "$S/analyze-image.sh"
 assert_rc "analyze-image 缺 image → 2" 2
 run "$S/run-app.sh"
 assert_rc "run-app 缺 image → 2" 2
+
+echo "== 1b. core in-process 测试（pcap_probe / NVD 缓存 / 原子写 / 自动回写 / spawn） =="
+run python3 "$SELF_DIR/test_core.py"
+assert_rc "core in-process 测试 → 0" 0
+assert_out "core 测试汇总 PASS" "CORE_TESTS: PASS"
 
 echo "== 2. config =="
 assert_file "插件 config.json 存在" "$PLUGIN_ROOT/config.json"
@@ -260,6 +269,18 @@ run env VUL_CONFIG="$T/cfg_expand_bad.json" "$S/config.sh" get expand.max_candid
 assert_out "expand.max_candidates 越界被钳制到 50" "50"
 run env VUL_CONFIG="$T/cfg_expand_bad.json" "$S/config.sh" get expand.timeout_secs
 assert_out "expand.timeout_secs 越界钳制到 1" "1"
+cat > "$T/cfg_badprefix.json" <<'JSON'
+{"image_prefix":"../evil"}
+JSON
+run env VUL_CONFIG="$T/cfg_badprefix.json" "$S/config.sh" get image_prefix
+assert_rc "非法 image_prefix（..）→ 1" 1
+cat > "$T/cfg_world.json" <<'JSON'
+{"image_prefix":"acme"}
+JSON
+chmod 666 "$T/cfg_world.json"
+run env VUL_CONFIG="$T/cfg_world.json" "$S/config.sh" get image_prefix
+assert_rc "world-writable 配置被拒绝 → 1" 1
+chmod 644 "$T/cfg_world.json"
 
 echo "== 3. delivery-check 正例 =="
 gen "$T/g_ok" "$CVE"
@@ -740,6 +761,8 @@ fi
 
 echo "== 8. hooks guard（Bash 红线拦截） =="
 guard() { OUT=$(printf '%s' "$1" | python3 "$PLUGIN_ROOT/hooks/guard-bash.py" 2>&1); RC=$?; }
+guard_cmd() { OUT=$(python3 -c 'import json,sys; print(json.dumps({"tool_name":"Bash","tool_input":{"command":sys.argv[1]}}))' "$1" | python3 "$PLUGIN_ROOT/hooks/guard-bash.py" 2>&1); RC=$?; }
+guard_write() { OUT=$(python3 -c 'import json,sys; print(json.dumps({"tool_name":sys.argv[1],"tool_input":{"file_path":sys.argv[2]}}))' "$1" "$2" | python3 "$PLUGIN_ROOT/hooks/guard-bash.py" 2>&1); RC=$?; }
 guard '{"tool_name":"Bash","tool_input":{"command":"docker run --network host -it img"}}'
 assert_rc "--network host → 拦截(2)" 2
 guard '{"tool_name":"Bash","tool_input":{"command":"docker system prune -af"}}'
@@ -754,6 +777,58 @@ guard '{"tool_name":"Bash","tool_input":{"command":"CAPTURE_STATE_DIR=/tmp/x dum
 assert_rc "抓包状态 /tmp → 拦截(2)" 2
 guard '{"tool_name":"Bash","tool_input":{"command":"docker ps && ip route show"}}'
 assert_rc "docker ps / ip route show → 放行(0)" 0
+guard_cmd 'docker run --network "host" img'
+assert_rc "引号 --network host → 拦截(2)" 2
+guard_cmd "docker run --network 'host' img"
+assert_rc "单引号 --network host → 拦截(2)" 2
+guard_cmd 'docker run --network=host img'
+assert_rc "--network=host → 拦截(2)" 2
+guard_cmd "bash -c 'docker run --network host img'"
+assert_rc "嵌套 bash -c 中的 --network host → 拦截(2)" 2
+guard_cmd 'docker run --network "$NW" img'
+assert_rc "动态 --network 值 → 拦截(2)" 2
+guard_cmd 'docker run --privileged img'
+assert_rc "--privileged → 拦截(2)" 2
+guard_cmd 'docker run --cap-add=ALL img'
+assert_rc "--cap-add → 拦截(2)" 2
+guard_cmd 'docker run --pid=host img'
+assert_rc "--pid=host → 拦截(2)" 2
+guard_cmd 'docker run -v /var/run/docker.sock:/var/run/docker.sock img'
+assert_rc "挂载 docker.sock → 拦截(2)" 2
+guard_cmd 'docker run --mount type=bind,source=/var/run/docker.sock,target=/x img'
+assert_rc "--mount docker.sock → 拦截(2)" 2
+guard_cmd 'docker run -v /:/host img'
+assert_rc "挂载 / → 拦截(2)" 2
+guard_cmd 'docker run -v /etc:/etc img'
+assert_rc "挂载 /etc → 拦截(2)" 2
+guard_cmd 'd=docker; $d run -v /:/host img'
+assert_rc "变量命令 + 挂载 / → 拦截(2)" 2
+guard_cmd 'd=docker; $d run -v /etc:/etc img'
+assert_rc "变量命令 + 挂载 /etc → 拦截(2)" 2
+guard_cmd 'docker run --network bridge -v "$PWD/data:/data" img'
+assert_rc "合法 docker run（bridge + 项目内挂载）→ 放行(0)" 0
+guard_cmd 'echo hi > ~/.config/vul/config.json'
+assert_rc "Bash 写 ~/.config/vul/config.json → 拦截(2)" 2
+guard_cmd 'D=~/.config/vul; echo hi > $D/config.json'
+assert_rc "Bash 变量路径写配置 → 拦截(2)" 2
+guard_cmd 'cat ~/.config/vul/config.json'
+assert_rc "Bash 只读配置文件 → 放行(0)" 0
+guard_cmd 'VUL_CONFIG=/tmp/x delivery-check.sh proj'
+assert_rc "内联 VUL_CONFIG → 拦截(2)" 2
+guard_cmd 'env DELIVERY_ALLOW_FORBIDDEN=1 scripts/delivery-check.sh proj'
+assert_rc "内联 DELIVERY_ALLOW_FORBIDDEN → 拦截(2)" 2
+OUT=$(printf 'not-json' | python3 "$PLUGIN_ROOT/hooks/guard-bash.py" 2>&1); RC=$?
+assert_rc "hook 输入非法 JSON → 拦截(2)" 2
+OUT=$(printf '' | python3 "$PLUGIN_ROOT/hooks/guard-bash.py" 2>&1); RC=$?
+assert_rc "hook 输入为空 → 拦截(2)" 2
+guard '{"tool_name":"Read","tool_input":{"file_path":"/tmp/x"}}'
+assert_rc "非 Bash/Write 工具 → 放行(0)" 0
+guard_write Write "$XDG_CONFIG_HOME/vul/config.json"
+assert_rc "Write 用户配置 → 拦截(2)" 2
+guard_write Edit "$PLUGIN_ROOT/config.json"
+assert_rc "Edit 插件配置 → 拦截(2)" 2
+guard_write Write "$T/not-config.txt"
+assert_rc "Write 普通文件 → 放行(0)" 0
 
 echo "== 9. docker 脚本（mock / 用法） =="
 MOCKBIN="$T/mockbin"; mkdir -p "$MOCKBIN"
@@ -781,6 +856,36 @@ assert_out "run-app 输出 FAIL" "RUN_APP: FAIL"
 run env PATH="$MOCKBIN:$PATH" MOCK_RUNNING=1 "$S/run-app.sh" fakeimg app-name
 assert_rc "run-app 容器运行中 → 0" 0
 assert_out "run-app 输出 OK" "RUN_APP: OK"
+
+MPROJ="$T/mountproj"; mkdir -p "$MPROJ/data" "$T/outside"
+echo hi > "$MPROJ/data/f.txt"
+run_in_mount() { local d="$1"; shift; OUT=$(cd "$d" && env PATH="$MOCKBIN:$PATH" MOCK_RUNNING=1 "$@" 2>&1); RC=$?; }
+run_in_mount "$MPROJ" "$S/run-app.sh" fakeimg app-name --mount data:/data
+assert_rc "run-app 合法 --mount（cwd 内）→ 0" 0
+assert_out "run-app 合法 --mount 输出 OK" "RUN_APP: OK"
+run_in_mount "$MPROJ" "$S/run-app.sh" fakeimg app-name --mount data:/data:ro
+assert_rc "run-app 合法 --mount :ro → 0" 0
+run_in_mount "$MPROJ" "$S/run-app.sh" fakeimg app-name --mount /:/host
+assert_rc "run-app --mount / → 2" 2
+run_in_mount "$MPROJ" "$S/run-app.sh" fakeimg app-name --mount /etc:/etc
+assert_rc "run-app --mount /etc → 2" 2
+run_in_mount "$MPROJ" "$S/run-app.sh" fakeimg app-name --mount /var/run/docker.sock:/var/run/docker.sock
+assert_rc "run-app --mount docker.sock → 2" 2
+ln -s /etc "$MPROJ/evil"
+run_in_mount "$MPROJ" "$S/run-app.sh" fakeimg app-name --mount evil:/etc
+assert_rc "run-app --mount 符号链接逃逸 → 2" 2
+run_in_mount "$MPROJ" "$S/run-app.sh" fakeimg app-name --mount ../outside:/x
+assert_rc "run-app --mount 相对路径逃逸 → 2" 2
+run_in_mount "$MPROJ" "$S/run-app.sh" fakeimg app-name --mount data:rel
+assert_rc "run-app --mount 容器路径非绝对 → 2" 2
+run_in_mount "$MPROJ" "$S/run-app.sh" fakeimg app-name --mount data:/
+assert_rc "run-app --mount 容器路径为 / → 2" 2
+run_in_mount "$MPROJ" "$S/run-app.sh" fakeimg app-name --mount data
+assert_rc "run-app --mount 缺少冒号 → 2" 2
+run_in_mount "$MPROJ" "$S/run-app.sh" fakeimg app-name --mount data:/data:z
+assert_rc "run-app --mount 非法选项 → 2" 2
+run_in_mount "$MPROJ" "$S/run-app.sh" fakeimg app-name --mount data:/data:
+assert_rc "run-app --mount 空选项（末尾冒号）→ 2" 2
 
 # verify-image 用 mock docker + mock curl
 MOCKV="$T/mockv"; mkdir -p "$MOCKV"; MVSTATE="$T/mockv-state"; mkdir -p "$MVSTATE"
@@ -840,7 +945,13 @@ cat > "$MOCKE/docker" <<'SH'
 #!/bin/bash
 if [ "${1:-}" = "image" ] && [ "${2:-}" = "inspect" ]; then
   case "$*" in
-    *RepoTags*) echo "topsec/app:1.0" ;;
+    *RepoTags*)
+      if [[ "$*" == *".Id"* || "$*" == *".Size"* ]]; then
+        if [ -f "${MOCK_LOADED:-/nonexistent}" ]; then id="${MOCK_ID2}"; else id="${MOCK_ID1}"; fi
+        printf '%s|topsec/app:1.0|1000\n' "$id"
+      else
+        echo "topsec/app:1.0"
+      fi ;;
     *".Id"*)
       if [ -f "${MOCK_LOADED:-/nonexistent}" ]; then echo "${MOCK_ID2}"; else echo "${MOCK_ID1}"; fi ;;
     *".Size"*) echo "1000" ;;
@@ -851,8 +962,11 @@ fi
 if [ "${1:-}" = "save" ]; then
   shift; out=""
   while [ $# -gt 0 ]; do case "$1" in -o) out="$2"; shift 2 ;; *) shift ;; esac; done
-  [ -n "$out" ] || exit 1
-  tar -cf "$out" -C "$MOCK_PAYLOAD_DIR" payload
+  if [ -n "$out" ]; then
+    tar -cf "$out" -C "$MOCK_PAYLOAD_DIR" payload
+  else
+    tar -cf - -C "$MOCK_PAYLOAD_DIR" payload
+  fi
   exit 0
 fi
 if [ "${1:-}" = "load" ]; then
@@ -926,6 +1040,10 @@ json.dump({"vulnerabilities": search_items},
           open(os.path.join(d, "search.json"), "w"), indent=2)
 json.dump({"vulnerabilities": [seed]},
           open(os.path.join(d, "seed.json"), "w"), indent=2)
+seed_nocpe = mk(seed_id, published="2025-12-01T00:00:00.000")
+seed_nocpe["cve"]["configurations"] = []
+json.dump({"vulnerabilities": [seed_nocpe]},
+          open(os.path.join(d, "seed_nocpe.json"), "w"), indent=2)
 json.dump({"vulnerabilities": []},
           open(os.path.join(d, "empty.json"), "w"), indent=2)
 open(os.path.join(d, "empty.html"), "w").write("<html><body>No results</body></html>")
@@ -977,6 +1095,27 @@ run env VUL_CONFIG="$T/cfg_expand_off.json" "$S/nvd-search.sh" --seed "$CVE" --p
 assert_rc "expand.enabled=false → 0 SKIPPED" 0
 assert_out "SKIPPED disabled 哨兵" "NVD_SEARCH: SKIPPED disabled"
 
+cat > "$T/cfg_expand_false_bool.json" <<'JSON'
+{"expand": false}
+JSON
+run env VUL_CONFIG="$T/cfg_expand_false_bool.json" "$S/config.sh" get expand.enabled
+assert_out "expand:false 简写解析为 False" "False"
+run env VUL_CONFIG="$T/cfg_expand_false_bool.json" "$S/nvd-search.sh" --seed "$CVE" --project "$T/nvdproj"
+assert_rc "expand:false 简写 → 0 SKIPPED" 0
+assert_out "expand:false 简写 SKIPPED disabled" "NVD_SEARCH: SKIPPED disabled"
+
+cat > "$T/cfg_expand_badtype.json" <<'JSON'
+{"expand": "off"}
+JSON
+run env VUL_CONFIG="$T/cfg_expand_badtype.json" "$S/config.sh" get expand.enabled
+assert_rc "expand 非对象/布尔 → 1" 1
+
+cat > "$T/cfg_expand_badenabled.json" <<'JSON'
+{"expand": {"enabled": "maybe"}}
+JSON
+run env VUL_CONFIG="$T/cfg_expand_badenabled.json" "$S/config.sh" get expand.enabled
+assert_out "expand.enabled 非法值 fail-closed 为 False" "False"
+
 run "$S/nvd-search.sh" --seed GHSA-abcd-1234-efgh
 assert_rc "非 CVE 种子 → 2" 2
 
@@ -988,6 +1127,18 @@ run env VUL_CONFIG="$T/cfg_expand_noph.json" VUL_NVD_FIXTURE_API_DETAIL="$T/nvdf
 assert_rc "query_url 缺占位符 → 2" 2
 assert_out "提示缺少占位符" "占位符"
 
+NOPH_JSON=$(env VUL_CONFIG="$T/cfg_expand_noph.json" VUL_NVD_FIXTURE_API_DETAIL="$T/nvdfix/seed.json" \
+  "$S/nvd-search.sh" --seed "$CVE" --project "$T/nvdproj" --json 2>/dev/null)
+NOPH_RC=$?
+if [ "$NOPH_RC" -eq 2 ]; then PASS=$((PASS+1)); echo "  [ok]   --json 用法错误仍返回 2"
+else FAIL=$((FAIL+1)); echo "  [FAIL] --json 用法错误仍返回 2 (rc=$NOPH_RC)"; fi
+check_py "--json 用法错误输出完整 JSON 失败对象" '
+import json, sys
+d = json.load(sys.stdin)
+assert d["status"] == "FAIL" and "error" in d and "sentinel" in d, d
+assert d["sentinel"].startswith("NVD_SEARCH: FAIL"), d["sentinel"]
+' "$NOPH_JSON"
+
 cat > "$T/cfg_expand_badhost.json" <<'JSON'
 {"expand":{"query_url":"https://evil.example/vuln/search?keyword={keyword}"}}
 JSON
@@ -998,6 +1149,39 @@ assert_out "提示 host 白名单" "白名单"
 
 run "$S/nvd-search.sh" --seed "$CVE" --write-doc "$T/nvdproj/docs/wrong-name.md"
 assert_rc "--write-doc 文件名不含种子 ID → 2" 2
+
+run NFX "$S/nvd-search.sh" --seed "$CVE" --project "$T/nvdproj" \
+  --write-doc "$T/nvdproj/REPORT-CVE-2026-900001.md"
+assert_rc "--write-doc 不能指向交付报告 → 2" 2
+run NFX "$S/nvd-search.sh" --seed "$CVE" --project "$T/nvdproj" \
+  --out "$T/nvdproj/MANIFEST.json"
+assert_rc "--out 不能写出 work/ → 2" 2
+assert_file "--out 被拒绝后 MANIFEST 仍在" "$T/nvdproj/MANIFEST.json"
+
+run env VUL_NVD_FIXTURE_HTML="$T/nvdfix/search.html" \
+  VUL_NVD_FIXTURE_API_DETAIL="$T/nvdfix/seed_nocpe.json" \
+  VUL_NVD_FIXTURE_API_SEARCH="$T/nvdfix/search.json" \
+  "$S/nvd-search.sh" --seed "$CVE" --project "$T/nvdproj"
+assert_rc "种子无 CPE → 0 SKIPPED" 0
+assert_out "SKIPPED no-seed-cpe 哨兵" "NVD_SEARCH: SKIPPED no-seed-cpe"
+
+gen "$T/nvdrec" "$CVE"
+python3 - "$T/nvdrec/MANIFEST.json" <<'PY'
+import json, sys
+p = sys.argv[1]
+m = json.load(open(p, encoding="utf-8"))
+m["cves"][0]["discovered_from"] = "CVE-2026-0001"
+json.dump(m, open(p, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+PY
+run NFX "$S/nvd-search.sh" --seed "$CVE" --project "$T/nvdrec"
+assert_rc "候选种子禁止递归扩展 → 0 SKIPPED" 0
+assert_out "SKIPPED recursive-seed 哨兵" "NVD_SEARCH: SKIPPED recursive-seed"
+REC_OUT=$(NFX "$S/nvd-search.sh" --seed "$CVE" --project "$T/nvdrec" --allow-recursive --json 2>/dev/null)
+check_py "--allow-recursive 显式放行候选种子" '
+import json, sys
+d = json.load(sys.stdin)
+assert d["status"] == "OK", d
+' "$REC_OUT"
 
 JSON_OUT=$(NFX "$S/nvd-search.sh" --seed "$CVE" --project "$T/nvdproj" --json \
   --out "$T/nvdproj/work/nvd-search.json" \
@@ -1018,12 +1202,13 @@ assert d["keyword"] == "dir-816l", d
 assert d["keyword_source"] == "cpe", d
 assert "keyword=dir-816l" in d["query_url"], d["query_url"]
 assert "sortOrder=5" in d["query_url"] and "sortDirection=2" in d["query_url"], d["query_url"]
-assert d["total_found"] == 14, d["total_found"]
-assert len(d["candidates"]) == 13, len(d["candidates"])
-assert d["selected"] == ["CVE-2026-910002","CVE-2026-910001","CVE-2026-910012",
-                         "CVE-2026-910010","CVE-2026-910011"], d["selected"]
+assert d["total_found"] == 15, d["total_found"]
+assert len(d["candidates"]) == 14, len(d["candidates"])
+assert d["selected"] == ["CVE-2026-910099","CVE-2026-910002","CVE-2026-910011",
+                         "CVE-2026-910001","CVE-2026-910010"], d["selected"]
 by = {c["id"]: c for c in d["candidates"]}
-assert "CVE-2026-910099" not in by, "api-only ID leaked into web channel"
+assert "CVE-2026-910099" in by, "API enrichment ID must enter merged candidate pool"
+assert by["CVE-2026-910099"]["decision"] == "selected", by["CVE-2026-910099"]
 assert "CVE-2026-900001" not in by, "seed listed as candidate"
 assert by["CVE-2026-910007"]["reason"] == "other-product"
 assert by["CVE-2026-910005"]["reason"] == "av-not-network"
@@ -1033,23 +1218,72 @@ assert by["CVE-2026-910008"]["reason"] == "rejected"
 assert by["CVE-2026-910009"]["reason"] == "already-present"
 assert by["CVE-2026-910013"]["reason"] == "no-api-record"
 assert by["CVE-2026-910004"]["reason"] == "over-limit"
+assert by["CVE-2026-910012"]["reason"] == "over-limit"
 assert by["CVE-2026-910004"]["priority"] == 2
 assert by["CVE-2026-910004"]["version_match"] == "unknown"
 assert by["CVE-2026-910002"]["version_match"] == "match"
 assert by["CVE-2026-910002"]["reason"] == "same-product,av:N,version=match"
-assert d["sentinel"] == "NVD_SEARCH: OK found=14 selected=5 channel=web keyword=dir-816l", d["sentinel"]
+assert d["sentinel"] == "NVD_SEARCH: OK found=15 selected=5 channel=web keyword=dir-816l", d["sentinel"]
 ' "$JSON_OUT"
 
 assert_file "--out 写出 JSON" "$T/nvdproj/work/nvd-search.json"
+if python3 - "$T/nvdproj/work/nvd-search.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+assert d.get("sentinel") == "NVD_SEARCH: OK found=15 selected=5 channel=web keyword=dir-816l", d.get("sentinel")
+PY
+then PASS=$((PASS+1)); echo "  [ok]   --out JSON 含 sentinel 字段"
+else FAIL=$((FAIL+1)); echo "  [FAIL] --out JSON 含 sentinel 字段"; fi
 assert_file "--write-doc 写出候选文档" "$T/nvdproj/docs/CVE-2026-900001-nvd-candidates.md"
 run grep -F "CVE-2026-910013" "$T/nvdproj/docs/CVE-2026-900001-nvd-candidates.md"
 assert_rc "候选文档含跳过候选 ID（正文）" 0
 run grep -F "over-limit" "$T/nvdproj/docs/CVE-2026-900001-nvd-candidates.md"
 assert_out "候选文档记录 over-limit 原因" "over-limit"
 
+printf '\n- REPRO-RESULT-KEEP-ME\n' >> "$T/nvdproj/docs/CVE-2026-900001-nvd-candidates.md"
+NFX "$S/nvd-search.sh" --seed "$CVE" --project "$T/nvdproj" \
+  --write-doc "$T/nvdproj/docs/CVE-2026-900001-nvd-candidates.md" >/dev/null 2>&1
+run grep -F "REPRO-RESULT-KEEP-ME" "$T/nvdproj/docs/CVE-2026-900001-nvd-candidates.md"
+assert_rc "重跑候选文档保留复现结果节" 0
+
+mkdir -p "$T/nvdproj2/docs"
+printf 'KEEP-ORIGINAL\n' > "$T/nvdproj2/docs/CVE-2026-900001-nvd-candidates.md"
+run NFX "$S/nvd-search.sh" --seed "$CVE" --project "$T/nvdproj2" \
+  --write-doc "$T/nvdproj2/docs/CVE-2026-900001-nvd-candidates.md"
+assert_rc "已有非候选文档拒绝覆盖 → 2" 2
+run grep -F "KEEP-ORIGINAL" "$T/nvdproj2/docs/CVE-2026-900001-nvd-candidates.md"
+assert_rc "拒绝覆盖保持原文件" 0
+
+if python3 - "$S" <<'PY'
+import sys, urllib.request
+sys.path.insert(0, sys.argv[1])
+import nvd_search
+for url in ("https://nvd.nist.gov:444/x", "https://u:p@nvd.nist.gov/x", "http://nvd.nist.gov/x"):
+    try:
+        nvd_search.check_url(url)
+    except nvd_search.FetchError:
+        pass
+    else:
+        raise SystemExit(1)
+req = urllib.request.Request(
+    "https://services.nvd.nist.gov/rest/json/cves/2.0?cveId=CVE-2026-900001",
+    headers={"apiKey": "SECRET"},
+)
+h = nvd_search._SafeRedirectHandler()
+new = h.redirect_request(req, None, 302, "Found", {}, "https://nvd.nist.gov/vuln/detail/x")
+assert new is not None
+assert "apikey" not in {k.lower() for k in new.headers}, new.headers
+new2 = h.redirect_request(req, None, 302, "Found", {}, "https://services.nvd.nist.gov/rest/json/cves/2.0?x=1")
+assert new2 is not None
+h2 = {k.lower(): v for k, v in new2.headers.items()}
+assert h2.get("apikey") == "SECRET", h2
+PY
+then PASS=$((PASS+1)); echo "  [ok]   check_url 限制端口/用户信息，重定向剥离 API key"
+else FAIL=$((FAIL+1)); echo "  [FAIL] check_url/重定向 API key 单测"; fi
+
 run NFX "$S/nvd-search.sh" --seed "$CVE" --project "$T/nvdproj"
 assert_rc "人类模式 → 0" 0
-assert_out "人类模式末行 OK 哨兵" "NVD_SEARCH: OK found=14 selected=5 channel=web keyword=dir-816l"
+assert_out "人类模式末行 OK 哨兵" "NVD_SEARCH: OK found=15 selected=5 channel=web keyword=dir-816l"
 assert_out "人类模式打印跳过原因" "version-mismatch"
 
 KW_OUT=$(NFX "$S/nvd-search.sh" --seed "$CVE" --project "$T/nvdproj" --keyword "D-Link DIR-816L" --json 2>/dev/null)
@@ -1065,11 +1299,11 @@ MAX_OUT=$(NFX "$S/nvd-search.sh" --seed "$CVE" --project "$T/nvdproj" --max 2 --
 check_py "--max 2 只选前 2 个匹配版本，其余 over-limit" '
 import json, sys
 d = json.load(sys.stdin)
-assert d["selected"] == ["CVE-2026-910002","CVE-2026-910001"], d["selected"]
+assert d["selected"] == ["CVE-2026-910099","CVE-2026-910002"], d["selected"]
 by = {c["id"]: c for c in d["candidates"]}
 assert by["CVE-2026-910012"]["reason"] == "over-limit", by["CVE-2026-910012"]
 assert by["CVE-2026-910004"]["reason"] == "over-limit", by["CVE-2026-910004"]
-assert d["sentinel"].startswith("NVD_SEARCH: OK found=14 selected=2 channel=web"), d["sentinel"]
+assert d["sentinel"].startswith("NVD_SEARCH: OK found=15 selected=2 channel=web"), d["sentinel"]
 ' "$MAX_OUT"
 
 API_OUT=$(env VUL_NVD_FIXTURE_HTML=- VUL_NVD_FIXTURE_API_DETAIL="$T/nvdfix/seed.json" \
@@ -1109,11 +1343,12 @@ check_py "same_product_only=false 不做产品过滤（仍仅 AV:N）" '
 import json, sys
 d = json.load(sys.stdin)
 assert d["status"] == "OK", d
-assert d["selected"][0] == "CVE-2026-910007", d["selected"]
-by = {c["id"]: c for c in d["candidates"]}
-assert by["CVE-2026-910007"]["reason"].startswith("product-unfiltered,av:N"), by["CVE-2026-910007"]
-assert by["CVE-2026-910005"]["reason"] == "av-not-network", by["CVE-2026-910005"]
+assert d["selected"][0] == "CVE-2026-910099", d["selected"]
 assert len(d["selected"]) == 5, d["selected"]
+by = {c["id"]: c for c in d["candidates"]}
+assert by["CVE-2026-910007"]["reason"] == "over-limit", by["CVE-2026-910007"]
+assert by["CVE-2026-910007"]["eligible_reason"].startswith("product-unfiltered,av:N"), by["CVE-2026-910007"]
+assert by["CVE-2026-910005"]["reason"] == "av-not-network", by["CVE-2026-910005"]
 ' "$RELAX_OUT"
 
 # 多 CVE 交付 + 候选文档 + discovered_from 仍通过门禁（跳过 ID 只在正文）
@@ -1151,6 +1386,414 @@ MD
 run "$S/delivery-check.sh" "$T/g_multi"
 assert_rc "多 CVE + 候选文档 + discovered_from → 0" 0
 assert_out "多 CVE 门禁 PASS" "DELIVERY_CHECK: PASS"
+
+echo "== 12. vulctl：原子合并 / 并发隔离 / 批量调度 =="
+
+run_json() { OUT=$("$@" 2>/dev/null); RC=$?; }
+
+cat > "$T/mk_batch_project.py" <<'PY'
+#!/usr/bin/env python3
+import hashlib, json, os, struct, sys
+d = sys.argv[1]
+cves = sys.argv[2:]
+nonce = os.environ.get("_VUL_TEST_NONCE", "RV-TEST-NONCE-0001")
+os.makedirs(os.path.join(d, "poc"), exist_ok=True)
+os.makedirs(os.path.join(d, "evidence"), exist_ok=True)
+entries, sums = [], []
+for cid in cves:
+    low, up = cid.lower(), cid.upper()
+    poc_rel = f"poc/{low}.py"
+    pcap_rel = f"evidence/{up}.pcap"
+    rep_rel = f"REPORT-{up}.md"
+    with open(os.path.join(d, poc_rel), "w") as f:
+        f.write('import sys\nprint("REPRO_VERDICT: PASS batch")\nsys.exit(0)\n')
+    with open(os.path.join(d, rep_rel), "w") as f:
+        f.write(f"# {up}\n\n**复现结果：PASS**\n\nfixture report\n")
+    payload = (nonce + " ").encode() + b"\x00" * 16
+    p = os.path.join(d, pcap_rel)
+    with open(p, "wb") as f:
+        f.write(struct.pack("<IHHiIII", 0xa1b2c3d4, 2, 4, 0, 0, 65535, 1))
+        f.write(struct.pack("<IIII", 0, 0, len(payload), len(payload)))
+        f.write(payload)
+    h = hashlib.sha256(open(p, "rb").read()).hexdigest()
+    sums.append(f"{h}  {up}.pcap")
+    entries.append({
+        "id": up, "title": "batch fixture", "verdict": "FAIL",
+        "evidence": "pending", "poc": poc_rel, "report": rep_rel,
+    })
+with open(os.path.join(d, "README.md"), "w") as f:
+    f.write("# batch fixture\n")
+with open(os.path.join(d, "evidence", "SHA256SUMS"), "w") as f:
+    f.write("\n".join(sums) + "\n")
+m = {
+    "schema": 1, "software": "fixture", "version": "1.0",
+    "image": {"tag": "fixture:1.0", "digest": "sha256:" + "a" * 64},
+    "cves": entries,
+}
+with open(os.path.join(d, "MANIFEST.json"), "w") as f:
+    json.dump(m, f, ensure_ascii=False, indent=2)
+PY
+
+cat > "$T/merge_ev_test.py" <<'PY'
+#!/usr/bin/env python3
+import hashlib, os, struct, subprocess, sys
+vulctl, stage, dest = sys.argv[1:4]
+os.makedirs(stage, exist_ok=True)
+procs = []
+for i in range(1, 9):
+    cid = f"CVE-2026-94010{i}"
+    name = f"{cid}.pcap"
+    src = os.path.join(stage, name)
+    payload = (f"merge-{i}-").encode() + b"\x00" * 24
+    with open(src, "wb") as f:
+        f.write(struct.pack("<IHHiIII", 0xa1b2c3d4, 2, 4, 0, 0, 65535, 1))
+        f.write(struct.pack("<IIII", 0, 0, len(payload), len(payload)))
+        f.write(payload)
+    h = hashlib.sha256(open(src, "rb").read()).hexdigest()
+    df = os.path.join(dest, name)
+    p = subprocess.Popen(
+        [sys.executable, vulctl, "merge-evidence", "--file", df, "--sha", h,
+         "--packets", "1", "--source", src, "--no-overwrite"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    procs.append((name, h, p))
+for name, h, p in procs:
+    _, err = p.communicate()
+    assert p.returncode == 0, (name, err)
+sums = {}
+for ln in open(os.path.join(dest, "SHA256SUMS"), encoding="utf-8"):
+    parts = ln.split(None, 1)
+    if len(parts) == 2:
+        sums[parts[1].strip()] = parts[0]
+assert "CVE-2026-930001.pcap" in sums, sums
+for name, h, _ in procs:
+    assert sums.get(name) == h, (name, sums.get(name), h)
+for name, h in sums.items():
+    got = hashlib.sha256(open(os.path.join(dest, name), "rb").read()).hexdigest()
+    assert got == h, name
+rows = open(os.path.join(dest, "MAP.tsv"), encoding="utf-8").read().splitlines()
+assert rows and rows[0].startswith("file\t"), rows[:1]
+names = {r.split("\t")[0] for r in rows[1:] if r.strip()}
+assert len(names) == 8, names
+assert not [f for f in os.listdir(dest) if f.startswith(".tmp-")], os.listdir(dest)
+print("EVIDENCE_MERGE_OK")
+PY
+
+# 基本批量：2 CVE、独立 pcap、并行 + 隔离工作区 + 合并后门禁
+python3 "$T/mk_batch_project.py" "$T/b_basic" CVE-2026-920001 CVE-2026-920002
+cat > "$T/b_basic/poc/cve-2026-920001.py" <<'PY'
+import sys
+open("isolated-relative.tmp", "w").write("workspace only")
+print("REPRO_VERDICT: PASS isolated write")
+sys.exit(0)
+PY
+cat > "$T/b_basic-spec.json" <<'JSON'
+{"jobs":[
+ {"cve":"CVE-2026-920001","poc":"poc/cve-2026-920001.py","pcap":"evidence/CVE-2026-920001.pcap","target":"http://127.0.0.1:18081","title":"Batch Title One","discovered_from":"CVE-2026-900001"},
+ {"cve":"CVE-2026-920002","poc":"poc/cve-2026-920002.py","pcap":"evidence/CVE-2026-920002.pcap","target":"http://127.0.0.1:18082"}
+]}
+JSON
+run_json python3 "$S/vulctl.py" batch --project "$T/b_basic" --spec "$T/b_basic-spec.json" --json --workers 2
+assert_rc "batch 基本并行（2 CVE, 独立 pcap）→ 0" 0
+check_py "batch JSON 两个 PASS 且已合并" '
+import json, sys
+d = json.load(sys.stdin)
+assert d["ok"] is True, d
+assert d["counts"] == {"PASS": 2, "FAIL": 0, "UNVERIFIED": 0, "error": 0}, d["counts"]
+assert len(d["jobs"]) == 2 and all(j["merged"] and j["verdict"] == "PASS" for j in d["jobs"])
+assert d["sentinel"].startswith("BATCH: OK total=2"), d["sentinel"]
+' "$OUT"
+assert_no_file "batch 相对写入留在隔离工作区（项目无残留）" "$T/b_basic/isolated-relative.tmp"
+run python3 -c '
+import json, sys
+m = json.load(open(sys.argv[1], encoding="utf-8"))
+assert len(m["cves"]) == 2, len(m["cves"])
+assert all(c["verdict"] == "PASS" and c.get("nonce") and c.get("verified_at")
+           and c.get("pcap_packets") == 1 and c.get("pcap_sha256") for c in m["cves"]), m["cves"]
+by = {c["id"]: c for c in m["cves"]}
+assert by["CVE-2026-920001"].get("title") == "Batch Title One", by["CVE-2026-920001"]
+assert by["CVE-2026-920001"].get("discovered_from") == "CVE-2026-900001", by["CVE-2026-920001"]
+print("MANIFEST_OK")
+' "$T/b_basic/MANIFEST.json"
+assert_rc "batch 合并 MANIFEST 两个 PASS 条目" 0
+assert_out "batch 合并 MANIFEST 校验输出" "MANIFEST_OK"
+run "$S/delivery-check.sh" "$T/b_basic"
+assert_rc "batch 合并后可过结构门禁" 0
+assert_out "batch 合并后门禁 PASS" "DELIVERY_CHECK: PASS"
+
+# 合并后门禁失败：batch 必须报 FAIL（JSON gate.ok=false / 非 0 退出），不因任务 PASS 就放行
+python3 "$T/mk_batch_project.py" "$T/b_gate" CVE-2026-926001
+printf 'topsec leak\n' > "$T/b_gate/evidence/note.md"
+cat > "$T/b_gate-spec.json" <<'JSON'
+{"jobs":[{"cve":"CVE-2026-926001","poc":"poc/cve-2026-926001.py","pcap":"evidence/CVE-2026-926001.pcap","target":"http://127.0.0.1:18083"}]}
+JSON
+run_json python3 "$S/vulctl.py" batch --project "$T/b_gate" --spec "$T/b_gate-spec.json" --json --workers 1
+assert_rc "batch 合并后门禁失败 → 1" 1
+check_py "batch 门禁失败 JSON 标记 gate=FAIL" '
+import json, sys
+d = json.load(sys.stdin)
+assert d["ok"] is False, d
+assert d["counts"]["PASS"] == 1 and d["counts"]["error"] == 0, d["counts"]
+assert d["jobs"][0]["merged"] is True, d["jobs"][0]
+assert d["gate"]["ok"] is False and d["gate"]["exit_code"] == 1, d["gate"]
+assert d["gate"]["sentinel"].startswith("DELIVERY_CHECK: FAIL"), d["gate"]["sentinel"]
+assert "gate=FAIL" in d["sentinel"] and d["sentinel"].startswith("BATCH: FAIL"), d["sentinel"]
+' "$OUT"
+
+# 批量 spec 校验 fail-closed
+cat > "$T/b_dup.json" <<'JSON'
+{"jobs":[
+ {"cve":"CVE-2026-920001","poc":"poc/cve-2026-920001.py","pcap":"evidence/CVE-2026-920001.pcap"},
+ {"cve":"CVE-2026-920001","poc":"poc/cve-2026-920002.py","pcap":"evidence/CVE-2026-920002.pcap"}
+]}
+JSON
+run python3 "$S/vulctl.py" batch --project "$T/b_basic" --spec "$T/b_dup.json"
+assert_rc "batch 重复 CVE → 2" 2
+assert_out "batch 重复 CVE 报错" "重复 CVE"
+cat > "$T/b_unknown.json" <<'JSON'
+{"jobs":[{"cve":"CVE-2026-920001","poc":"poc/cve-2026-920001.py","bogus":1}]}
+JSON
+run python3 "$S/vulctl.py" batch --project "$T/b_basic" --spec "$T/b_unknown.json" --json
+assert_rc "batch 未知字段 → 2" 2
+assert_out "batch json 模式错误仍输出 JSON" '"ok": false'
+assert_out "batch 未知字段报错" "未知字段"
+run python3 "$S/vulctl.py" batch --project "$T/b_basic" --spec "$T/b_basic-spec.json" --workers 0
+assert_rc "batch --workers 0 → 2" 2
+assert_out "batch workers 范围报错" "--workers"
+
+# 抓包目标已存在且未 force：在启动前拒绝，不改写 MANIFEST
+python3 "$T/mk_batch_project.py" "$T/b_exists" CVE-2026-921001
+cat > "$T/b_exists-spec.json" <<'JSON'
+{"jobs":[{"cve":"CVE-2026-921001","poc":"poc/cve-2026-921001.py","capture_port":18080}]}
+JSON
+run_json python3 "$S/vulctl.py" batch --project "$T/b_exists" --spec "$T/b_exists-spec.json" --json
+assert_rc "batch 抓包目标已存在且无 force → 1" 1
+assert_out "batch 拒绝覆盖既有 pcap" "目标已存在"
+check_py "batch 拒绝后不改写 MANIFEST" '
+import json, sys
+d = json.load(sys.stdin)
+assert d["ok"] is False and d["counts"]["error"] == 1, d
+' "$OUT"
+run python3 -c '
+import json, sys
+m = json.load(open(sys.argv[1], encoding="utf-8"))
+e = m["cves"][0]
+assert e["verdict"] == "FAIL" and e["evidence"] == "pending", e
+print("UNCHANGED")
+' "$T/b_exists/MANIFEST.json"
+assert_rc "batch 拒绝后 MANIFEST 保持原状" 0
+
+# 不同 target 可并行：两个 PoC 必须同时在运行才能都 PASS
+python3 "$T/mk_batch_project.py" "$T/b_par" CVE-2026-922001 CVE-2026-922002
+mkdir -p "$T/par_marks"
+python3 - "$T/b_par" "$T/par_marks" <<'PY'
+import os, sys
+root, marks = sys.argv[1:3]
+for cid, me, peer in (("CVE-2026-922001", "a", "b"), ("CVE-2026-922002", "b", "a")):
+    low = cid.lower()
+    code = (
+        "import os,sys,time\n"
+        f"marks={marks!r}\n"
+        f"open(os.path.join(marks,{me!r}+'.start'),'w').write('x')\n"
+        "deadline=time.time()+3\n"
+        "while time.time()<deadline:\n"
+        f"    if os.path.exists(os.path.join(marks,{peer!r}+'.start')):\n"
+        "        print('REPRO_VERDICT: PASS parallel')\n"
+        "        sys.exit(0)\n"
+        "    time.sleep(0.02)\n"
+        "print('REPRO_VERDICT: FAIL no peer started concurrently')\n"
+        "sys.exit(1)\n"
+    )
+    open(os.path.join(root, "poc", low + ".py"), "w").write(code)
+PY
+cat > "$T/b_par-spec.json" <<'JSON'
+{"jobs":[
+ {"cve":"CVE-2026-922001","poc":"poc/cve-2026-922001.py","pcap":"evidence/CVE-2026-922001.pcap","target":"http://127.0.0.1:18091"},
+ {"cve":"CVE-2026-922002","poc":"poc/cve-2026-922002.py","pcap":"evidence/CVE-2026-922002.pcap","target":"http://127.0.0.1:18092"}
+]}
+JSON
+run_json python3 "$S/vulctl.py" batch --project "$T/b_par" --spec "$T/b_par-spec.json" --json --workers 2
+assert_rc "batch 不同 target 可并行 → 0" 0
+check_py "batch 并发证明（双方同时启动）" '
+import json, sys
+d = json.load(sys.stdin)
+assert d["counts"]["PASS"] == 2, d["counts"]
+' "$OUT"
+
+# 相同 target 必须串行：若重叠，PoC 写 OVERLAP 标记
+python3 "$T/mk_batch_project.py" "$T/b_ser" CVE-2026-923001 CVE-2026-923002
+rm -f "$T/ser_lock" "$T/ser_overlap.log"
+python3 - "$T/b_ser" "$T/ser_lock" "$T/ser_overlap.log" <<'PY'
+import os, sys
+root, lock, log = sys.argv[1:4]
+code = (
+    "import os,sys,time\n"
+    f"lock={lock!r}\n"
+    "try:\n"
+    "    fd=os.open(lock, os.O_CREAT|os.O_EXCL|os.O_WRONLY)\n"
+    "except FileExistsError:\n"
+    f"    open({log!r},'a').write('OVERLAP\\n')\n"
+    "    print('REPRO_VERDICT: PASS overlap observed')\n"
+    "    sys.exit(0)\n"
+    "try:\n"
+    "    os.write(fd,b'x'); os.close(fd)\n"
+    "    time.sleep(0.25)\n"
+    "finally:\n"
+    "    try: os.unlink(lock)\n"
+    "    except FileNotFoundError: pass\n"
+    "print('REPRO_VERDICT: PASS serialized')\n"
+    "sys.exit(0)\n"
+)
+for cid in ("CVE-2026-923001", "CVE-2026-923002"):
+    open(os.path.join(root, "poc", cid.lower() + ".py"), "w").write(code)
+PY
+cat > "$T/b_ser-spec.json" <<'JSON'
+{"jobs":[
+ {"cve":"CVE-2026-923001","poc":"poc/cve-2026-923001.py","pcap":"evidence/CVE-2026-923001.pcap","target":"http://127.0.0.1:19999"},
+ {"cve":"CVE-2026-923002","poc":"poc/cve-2026-923002.py","pcap":"evidence/CVE-2026-923002.pcap","target":"http://127.0.0.1:19999"}
+]}
+JSON
+run_json python3 "$S/vulctl.py" batch --project "$T/b_ser" --spec "$T/b_ser-spec.json" --json --workers 2
+assert_rc "batch 相同 target 串行 → 0" 0
+check_py "batch 相同 target 两个 PASS" '
+import json, sys
+d = json.load(sys.stdin)
+assert d["counts"]["PASS"] == 2, d["counts"]
+' "$OUT"
+assert_no_file "batch 相同 target 无重叠执行" "$T/ser_overlap.log"
+
+# 并发 merge-entry：无丢条目、JSON 合法、无临时文件残留
+gen "$T/g_merge" CVE-2026-930001
+pids=()
+for i in 1 2 3 4 5 6 7 8; do
+  python3 "$S/vulctl.py" merge-entry --project "$T/g_merge" \
+    --cve "CVE-2026-93010$i" --verdict UNVERIFIED --detail "merge $i" \
+    --poc "$T/g_merge/poc/cve-2026-930001.py" >/dev/null 2>&1 &
+  pids+=($!)
+done
+merge_ok=1
+for p in "${pids[@]}"; do wait "$p" || merge_ok=0; done
+run test "$merge_ok" -eq 1
+assert_rc "并发 merge-entry 全部成功" 0
+run python3 -c '
+import json, sys
+m = json.load(open(sys.argv[1], encoding="utf-8"))
+ids = {c["id"] for c in m["cves"]}
+assert len(m["cves"]) == 9, len(m["cves"])
+assert all(f"CVE-2026-93010{i}" in ids for i in range(1, 9)), ids
+print("ENTRIES=9")
+' "$T/g_merge/MANIFEST.json"
+assert_rc "并发 merge-entry 无丢失条目、JSON 合法" 0
+assert_out "并发 merge-entry 条目数 9" "ENTRIES=9"
+run python3 "$S/vulctl.py" merge-entry --project "$T/g_merge" \
+  --cve CVE-2026-930201 --verdict FAIL --detail "new entry" \
+  --poc "$T/g_merge/poc/cve-2026-930001.py" \
+  --title "New Title" --discovered-from CVE-2026-930001
+assert_rc "merge-entry 支持 title/discovered_from → 0" 0
+run python3 -c '
+import json, sys
+m = json.load(open(sys.argv[1], encoding="utf-8"))
+e = [c for c in m["cves"] if c["id"] == "CVE-2026-930201"][0]
+assert e.get("title") == "New Title" and e.get("discovered_from") == "CVE-2026-930001", e
+print("META_OK")
+' "$T/g_merge/MANIFEST.json"
+assert_rc "merge-entry title/discovered_from 写入正确" 0
+assert_out "merge-entry 元数据输出" "META_OK"
+merge_tmp=$(find "$T/g_merge" -maxdepth 1 -name '.tmp-*' -print 2>/dev/null | wc -l | tr -d ' ')
+run test "$merge_tmp" -eq 0
+assert_rc "merge-entry 无临时文件残留" 0
+
+# 并发 merge-evidence：SHA256SUMS / MAP.tsv 无丢失、哈希一致、pcap 原子复制
+run python3 "$T/merge_ev_test.py" "$S/vulctl.py" "$T/ev_stage" "$T/g_merge/evidence"
+assert_rc "并发 merge-evidence 全部成功且一致" 0
+assert_out "并发 merge-evidence 校验输出" "EVIDENCE_MERGE_OK"
+run python3 "$S/vulctl.py" merge-evidence \
+  --file "$T/g_merge/evidence/CVE-2026-940101.pcap" --sha deadbeef \
+  --packets 1 --source "$T/ev_stage/CVE-2026-940101.pcap" --no-overwrite
+assert_rc "merge-evidence 已存在且 --no-overwrite → 1" 1
+assert_out "merge-evidence 拒绝覆盖提示" "目标已存在"
+
+# batch 抓包路径（mock repro-verify）：隔离工作区产出 -> --source 原子合入 evidence -> MANIFEST
+cp -R "$S" "$T/fake_scripts"
+cat > "$T/fake_scripts/repro-verify.sh" <<'SH'
+#!/bin/bash
+set -uo pipefail
+POC=""; PROJECT=""; CVE=""; CAP_PORT=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --project) PROJECT="${2:-}"; shift 2 ;;
+    --cve) CVE="${2:-}"; shift 2 ;;
+    --capture-port) CAP_PORT="${2:-}"; shift 2 ;;
+    --target|--capture-filter|--iface|--max-secs|--report|--timeout|--pcap|--nonce) shift 2 ;;
+    --json|--force|--update-manifest) shift ;;
+    --help|-h) exit 0 ;;
+    -*) shift 2 ;;
+    *) POC="$1"; shift ;;
+  esac
+done
+[ -n "$PROJECT" ] && [ -n "$CVE" ] || exit 2
+mkdir -p "$PROJECT/evidence"
+NONCE="${_VUL_TEST_NONCE:-RV-FAKE-CAP-0001}"
+BASE="$CVE.pcap"
+PCAP="$PROJECT/evidence/$BASE"
+python3 - "$PCAP" "$NONCE" <<'PY'
+import struct, sys
+p, nonce = sys.argv[1], sys.argv[2]
+payload = (nonce + " ").encode() + b"\x00" * 16
+with open(p, "wb") as f:
+    f.write(struct.pack("<IHHiIII", 0xa1b2c3d4, 2, 4, 0, 0, 65535, 1))
+    for i in range(2):
+        f.write(struct.pack("<IIII", i, 0, len(payload), len(payload)))
+        f.write(payload)
+PY
+H=$(sha256sum "$PCAP" | awk '{print $1}')
+printf '%s  %s\n' "$H" "$BASE" > "$PROJECT/evidence/SHA256SUMS"
+printf 'file\tsha256\tpackets\tiface\tfilter\tstarted_at\tstopped_at\ttag\tnonce\n' > "$PROJECT/evidence/MAP.tsv"
+printf '%s\t%s\t2\tany\ttcp port %s\t2026-01-01T00:00:00Z\t2026-01-01T00:00:01Z\tfake-cap\t%s\n' \
+  "$BASE" "$H" "${CAP_PORT:-0}" "$NONCE" >> "$PROJECT/evidence/MAP.tsv"
+python3 - "$POC" "$PCAP" "$H" "$NONCE" <<'PY'
+import json, sys
+poc, pcap, h, nonce = sys.argv[1:5]
+print(json.dumps({
+    "poc": poc, "verdict": "PASS", "detail": "fake capture",
+    "exit_code": 0, "elapsed_sec": 0,
+    "pcap": pcap, "pcap_sha256": h, "pcap_packets": 2, "nonce": nonce,
+}, ensure_ascii=False))
+PY
+exit 0
+SH
+python3 "$T/mk_batch_project.py" "$T/b_cap" CVE-2026-925001
+cat > "$T/b_cap-spec.json" <<'JSON'
+{"jobs":[{"cve":"CVE-2026-925001","poc":"poc/cve-2026-925001.py","target":"http://127.0.0.1:18099","capture_port":18099,"force":true}]}
+JSON
+run_json python3 "$T/fake_scripts/vulctl.py" batch --project "$T/b_cap" --spec "$T/b_cap-spec.json" --json --workers 2
+assert_rc "batch 抓包路径（mock repro）→ 0" 0
+check_py "batch 抓包合并：pcap 入 evidence 且计数/nonce 更新" '
+import json, sys
+d = json.load(sys.stdin)
+assert d["counts"]["PASS"] == 1 and d["jobs"][0]["merged"] is True, d
+assert d["jobs"][0]["pcap"] == "evidence/CVE-2026-925001.pcap", d["jobs"][0]
+' "$OUT"
+run python3 -c '
+import hashlib, json, os, sys
+root = sys.argv[1]
+m = json.load(open(os.path.join(root, "MANIFEST.json"), encoding="utf-8"))
+e = m["cves"][0]
+assert e["verdict"] == "PASS" and e["pcap_packets"] == 2, e
+p = os.path.join(root, "evidence", "CVE-2026-925001.pcap")
+h = hashlib.sha256(open(p, "rb").read()).hexdigest()
+assert e["pcap_sha256"] == h, (e["pcap_sha256"], h)
+sums = open(os.path.join(root, "evidence", "SHA256SUMS"), encoding="utf-8").read()
+assert h in sums and "CVE-2026-925001.pcap" in sums, sums
+mp = open(os.path.join(root, "evidence", "MAP.tsv"), encoding="utf-8").read()
+assert "fake-cap" in mp and "tcp port 18099" in mp, mp
+print("CAP_MERGE_OK")
+' "$T/b_cap"
+assert_rc "batch 抓包合并后 MANIFEST/SHA256SUMS/MAP.tsv 一致" 0
+assert_out "batch 抓包合并校验输出" "CAP_MERGE_OK"
+run bash -c 'cd "$1" && sha256sum -c SHA256SUMS >/dev/null' _ "$T/b_cap/evidence"
+assert_rc "batch 抓包合并后 SHA256SUMS 自验通过" 0
+run "$S/delivery-check.sh" "$T/b_cap"
+assert_rc "batch 抓包合并后门禁 PASS" 0
 
 echo
 TOTAL=$((PASS + FAIL))

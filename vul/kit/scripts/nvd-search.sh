@@ -1,6 +1,6 @@
 #!/bin/bash
 # usage: nvd-search.sh --seed <CVE-ID> [--project DIR] [--keyword KEYWORD] [--max N]
-#                      [--json] [--out FILE] [--write-doc FILE] [--help]
+#                      [--json] [--out FILE] [--write-doc FILE] [--allow-recursive] [--help]
 #
 # NVD 关键词扩展检索（expand.*，默认开启）：
 # 按配置 expand.query_url 抓取 NVD 搜索结果，解析 CVE 列表，并用 NVD API 2.0
@@ -10,6 +10,8 @@
 #
 # 关键词来源优先级：--keyword > expand.keyword > 种子 CPE product（去掉 _firmware）
 # > MANIFEST.software；都拿不到 → FAIL。
+# 单跳保护：种子在 MANIFEST 中带 discovered_from 时默认 SKIPPED recursive-seed，
+# 除非显式 --allow-recursive。
 #
 # 末行哨兵（人类模式）：
 #   NVD_SEARCH: OK found=<n> selected=<m> channel=<web|api> keyword=<k>[ degraded=1]

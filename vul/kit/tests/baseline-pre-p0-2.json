@@ -1,0 +1,27 @@
+{
+  "timestamp": "2026-12-18T10:26:06Z",
+  "git_rev": "ea0bf31",
+  "platform": "darwin",
+  "cves_in_scale_fixture": 10,
+  "python_startup_s": 0.0152,
+  "guard_hook_s": 0.0183,
+  "config_show_s": 0.0554,
+  "preflight_image_s": 0.2148,
+  "delivery_check_1_cve_s": 0.2562,
+  "delivery_check_n_cve_s": 0.684,
+  "status_n_cve_s": 0.0688,
+  "python_spawns": {
+    "delivery_check_n_cve": 16,
+    "preflight_image": 10,
+    "status_n_cve": 2
+  },
+  "docs": {
+    "files": 13,
+    "bytes": 72496
+  },
+  "tests": {
+    "elapsed_s": 25.592,
+    "rc": 0,
+    "result": "TESTS: PASS 244/244"
+  }
+}

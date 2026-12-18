@@ -14,13 +14,23 @@ $KIT/                         # 本目录
 ├── references/               # 按需展开的细则（config、命名、环境、瘦身、LAMP、CLI 安装、README）
 ├── scripts/                  # 全部可执行脚本（统一退出码 + 稳定哨兵，见 WORKFLOW §3）
 │   ├── lib.sh                # bash 公共函数（ID_ERE、pcap_packets、config 访问）
-│   ├── vul_common.py         # 唯一实现：ID 正则 / pcap(pcapng) 解析 / SHA256SUMS / nonce
+│   ├── vul_common.py         # 唯一实现：ID 正则 / 单遍 pcap_probe(pcapng) / SHA256SUMS / nonce
 │   ├── vul_config.py         # 配置合并与读取（config.json + 用户配置 + $VUL_CONFIG）
+│   ├── vulctl.py             # 单进程引擎：gate/preflight/repro-verify/status/clean-delivery +
+│   │                         #   原子合并/流式归档 + batch 调度（合并后统一门禁）
 │   ├── config.sh             # 配置查看入口
-│   ├── nvd_search.py         # NVD 关键词扩展检索：解析 + 筛选（同产品/版本优先/仅 AV:N）
+│   ├── nvd_search.py         # NVD 扩展检索入口（编排）
+│   ├── nvd_http.py           # NVD 网络访问/白名单/重定向/离线 fixture/缓存接入
+│   ├── nvd_cache.py          # NVD 持久缓存（TTL/ETag/304/429/损坏恢复/版本迁移）
+│   ├── nvd_parse.py          # NVD 响应解析 + CPE/版本归一
+│   ├── nvd_policy.py         # 项目扫描 + 候选筛选（同产品/版本优先/仅 AV:N）
+│   ├── nvd_output.py         # JSON/人类输出 + 候选文档
 │   └── nvd-search.sh         # 扩展检索入口（expand.*，默认开启；fail-open）
 ├── templates/                # poc-template.py / REPORT-CVE.md / MANIFEST.json
-└── tests/run-tests.sh        # 对脚本与门禁的回归测试（含对抗性用例）
+└── tests/
+    ├── run-tests.sh          # 黑盒回归/对抗性测试（含 test_core.py 调用）
+    ├── test_core.py          # 进程内核心单测（单遍 probe/缓存/原子写/自动回写/spawn）
+    └── bench.py              # 基线/性能采集脚本
 ```
 
 插件根另有 `config.json`（默认配置）、`hooks/hooks.json` + `hooks/guard-bash.py`（Bash 红线护栏）。

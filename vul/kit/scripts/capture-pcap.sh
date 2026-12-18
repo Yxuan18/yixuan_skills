@@ -188,8 +188,9 @@ do_stop() {
     echo "CAPTURE_PCAP: FAIL no-pcap"
     exit "$EX_FAIL"
   fi
-  local n
-  n=$(pcap_packets "$PCAP" 2>/dev/null || true)
+  local n bytes sha stats
+  stats=$(python3 "$SELF_DIR/vulctl.py" capture-stop --pcap="$PCAP" --meta="$META" 2>/dev/null) || true
+  read -r n bytes sha <<<"$stats"
   case "$n" in ''|*[!0-9]*) n=0 ;; esac
   if [ "$n" -lt 1 ]; then
     err "✗ pcap 为 0 帧：请求可能尚未落盘，或过滤器不匹配未抓到流量（${PCAP}）"
@@ -197,23 +198,6 @@ do_stop() {
     echo "CAPTURE_PCAP: FAIL packets=0"
     exit "$EX_FAIL"
   fi
-
-  local bytes sha stopped
-  bytes=$(file_size "$PCAP")
-  sha=$(sha256_of "$PCAP")
-  stopped=$(date -u +%FT%TZ)
-  python3 - "$META" "$stopped" "$n" "$bytes" "$sha" <<'PY'
-import json, sys
-meta, stopped, packets, nbytes, sha = sys.argv[1:6]
-try:
-    d = json.load(open(meta, encoding="utf-8"))
-except Exception:
-    d = {}
-d.update({"stopped_at": stopped, "packets": int(packets), "bytes": int(nbytes),
-          "sha256": sha, "status": "ok"})
-with open(meta, "w", encoding="utf-8") as f:
-    json.dump(d, f, ensure_ascii=False, indent=2)
-PY
 
   echo "[pcap] 文件: $PCAP ($bytes 字节, $n 包)"
   echo "[pcap] sha256: $sha"
@@ -281,87 +265,10 @@ do_archive() {
     exit "$EX_FAIL"
   fi
   [ -s "$PCAP" ] || { err "✗ 没有可归档的 pcap: $PCAP"; exit "$EX_FAIL"; }
-  local n
-  n=$(pcap_packets "$PCAP" 2>/dev/null || true)
-  case "$n" in ''|*[!0-9]*) n=0 ;; esac
-  if [ "$n" -lt 1 ]; then
-    err "✗ 源 pcap 为 0 帧或不可解析，拒绝归档: $PCAP"
-    echo "CAPTURE_PCAP: FAIL packets=0"
-    exit "$EX_FAIL"
-  fi
-  local dest_dir base
-  dest_dir=$(dirname "$DEST")
-  base=$(basename "$DEST")
-  case "$base" in *.pcap) ;; *) err "✗ 目标文件应以 .pcap 结尾: $DEST"; exit "$EX_USAGE" ;; esac
-  mkdir -p "$dest_dir" || { err "✗ 无法创建目录: $dest_dir"; exit "$EX_ENV"; }
-  if [ -e "$DEST" ] && [ "$FORCE" -ne 1 ]; then
-    err "✗ 目标已存在: ${DEST}（确认覆盖用 --force）"
-    exit "$EX_FAIL"
-  fi
-  local tmp="$dest_dir/.$base.$$.tmp"
-  cp "$PCAP" "$tmp" && mv -f "$tmp" "$DEST" || { rm -f "$tmp"; err "✗ 复制失败: $DEST"; exit "$EX_FAIL"; }
-  local src_sha dst_sha dn
-  src_sha=$(sha256_of "$PCAP")
-  dst_sha=$(sha256_of "$DEST")
-  if [ "$src_sha" != "$dst_sha" ]; then
-    err "✗ 归档后 sha256 不一致（src=$src_sha dst=${dst_sha}）"
-    exit "$EX_FAIL"
-  fi
-  dn=$(pcap_packets "$DEST" 2>/dev/null || true)
-  case "$dn" in ''|*[!0-9]*) dn=0 ;; esac
-  if [ "$dn" -lt 1 ]; then
-    err "✗ 归档后 pcap 不可解析或 0 帧: $DEST"
-    exit "$EX_FAIL"
-  fi
-
-  python3 - "$DEST" "$dst_sha" "$dn" "$META" <<'PY'
-import json, os, sys
-dest, sha, packets, meta = sys.argv[1:5]
-d = os.path.dirname(os.path.abspath(dest))
-base = os.path.basename(dest)
-sums = os.path.join(d, "SHA256SUMS")
-lines = []
-if os.path.isfile(sums):
-    for ln in open(sums, encoding="utf-8").read().splitlines():
-        parts = ln.split(None, 1)
-        if len(parts) == 2 and parts[1].strip() == base:
-            continue
-        if ln.strip():
-            lines.append(ln)
-lines.append(f"{sha}  {base}")
-lines.sort(key=lambda l: (l.split(None, 1)[1] if len(l.split(None, 1)) == 2 else l))
-with open(sums, "w", encoding="utf-8") as f:
-    f.write("\n".join(lines) + "\n")
-
-m = {}
-if os.path.isfile(meta):
-    try:
-        m = json.load(open(meta, encoding="utf-8"))
-    except Exception:
-        m = {}
-mapf = os.path.join(d, "MAP.tsv")
-header = "file\tsha256\tpackets\tiface\tfilter\tstarted_at\tstopped_at\ttag\tnonce\n"
-rows = []
-if os.path.isfile(mapf):
-    raw = open(mapf, encoding="utf-8").read().splitlines()
-    if raw and raw[0].startswith("file\t"):
-        rows = [r for r in raw[1:] if r.strip() and r.split("\t", 1)[0] != base]
-row = "\t".join([
-    base, sha, str(packets),
-    str(m.get("iface", "")), str(m.get("filter", "")),
-    str(m.get("started_at", "")), str(m.get("stopped_at", "")),
-    str(m.get("tag", "")), str(m.get("nonce", "")),
-])
-rows.append(row)
-with open(mapf, "w", encoding="utf-8") as f:
-    f.write(header + "\n".join(rows) + "\n")
-PY
-
-  if ! ( cd "$dest_dir" && sha256sum -c SHA256SUMS >/dev/null 2>&1 ); then
-    err "✗ 更新后的 SHA256SUMS 校验失败: $dest_dir/SHA256SUMS"
-    exit "$EX_FAIL"
-  fi
-  echo "CAPTURE_PCAP: OK archived=$DEST packets=$dn sha256=$dst_sha"
+  local arch_args=(--src="$PCAP" --dest="$DEST" --meta="$META")
+  [ "$FORCE" -eq 1 ] && arch_args+=(--force)
+  python3 "$SELF_DIR/vulctl.py" evidence-archive "${arch_args[@]}"
+  exit $?
 }
 
 do_discard() {

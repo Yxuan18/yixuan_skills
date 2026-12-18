@@ -16,6 +16,7 @@ EX_UNVERIFIED=4
 
 VUL_LIB_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 VUL_PLUGIN_ROOT=$(cd "$VUL_LIB_DIR/../.." && pwd)
+export PYTHONDONTWRITEBYTECODE=1
 
 err()  { printf '%s\n' "$*" >&2; }
 warn() { printf '⚠ %s\n' "$*" >&2; }
@@ -53,13 +54,10 @@ realpath_m() {
   python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$1"
 }
 
-# Single source of truth for supported ID formats (vul_common.py).
+# Single source of truth for supported ID formats is vul_common.py's ID_PATTERN.
+# Kept as a literal here to avoid a Python startup on every lib.sh source;
+# tests/run-tests.sh asserts this string equals vul_common.ID_PATTERN.
 ID_ERE='(CVE-[0-9]{4}-[0-9]{4,}|GHSA-[0-9a-z]{4}-[0-9a-z]{4}-[0-9a-z]{4}|VULN-[A-Za-z0-9][A-Za-z0-9_-]*)'
-if have_cmd python3; then
-  _vul_id_ere=$(python3 "$VUL_LIB_DIR/vul_common.py" id-ere 2>/dev/null || true)
-  [ -n "$_vul_id_ere" ] && ID_ERE="$_vul_id_ere"
-  unset _vul_id_ere
-fi
 
 # pcap_packets FILE -> print packet count on stdout.
 # One implementation for all scripts (vul_common.py): capinfos, tshark, then a

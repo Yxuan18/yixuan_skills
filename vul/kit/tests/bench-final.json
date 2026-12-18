@@ -1,0 +1,43 @@
+{
+  "timestamp": "2026-12-18T11:03:30Z",
+  "git_rev": "ea0bf31",
+  "platform": "darwin",
+  "cves_in_scale_fixture": 10,
+  "python_startup_s": 0.0166,
+  "guard_hook_s": 0.0193,
+  "config_show_s": 0.0297,
+  "preflight_image_s": 0.0685,
+  "delivery_check_1_cve_s": 0.0514,
+  "delivery_check_n_cve_s": 0.0574,
+  "status_1_cve_s": 0.0459,
+  "status_n_cve_s": 0.0449,
+  "repro_verify_1_cve_s": 0.0916,
+  "python_spawns": {
+    "delivery_check_n_cve": 1,
+    "preflight_image": 1,
+    "status_n_cve": 1,
+    "repro_verify_1_cve": 2,
+    "nvd_search_disabled": 1
+  },
+  "pcap_single_pass": {
+    "mb": 16,
+    "probe_single_pass_s": 0.0061,
+    "sha256_plus_contains_s": 0.0067,
+    "speedup": 1.1
+  },
+  "concurrency": {
+    "workers": 100,
+    "elapsed_s": 0.069,
+    "failures": 0,
+    "entries": 100
+  },
+  "docs": {
+    "files": 13,
+    "bytes": 81876
+  },
+  "tests": {
+    "elapsed_s": 18.647,
+    "rc": 0,
+    "result": "TESTS: PASS 295/295"
+  }
+}

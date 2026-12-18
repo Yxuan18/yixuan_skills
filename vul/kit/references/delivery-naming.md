@@ -28,7 +28,7 @@
 | POC | `poc/cve-<id>.py` | 文件名必须含 ID；`_` 开头的辅助文件与 `__init__.py` 除外 |
 | PCAP | `evidence/CVE-<id>.pcap` | 文件名必须含 ID；**不要 `.pcap.sha256` 单文件** |
 | 文档 | `REPORT-CVE-<id>.md` 或 `docs/CVE-<id>.md` | 文件名必须含 ID |
-| 扩展候选文档 | `docs/CVE-<seed>-nvd-candidates.md` | 文件名必须含**种子** ID（`nvd-search.sh --write-doc` 提前校验）；被跳过/未尝试的候选 ID 只能出现在正文，不能用于文件名 |
+| 扩展候选文档 | `docs/<种子 CVE>-nvd-candidates.md` | 文件名必须是种子完整 CVE ID + `-nvd-candidates.md`（`nvd-search.sh --write-doc` 严格校验并限制在 `docs/`）；被跳过/未尝试的候选 ID 只能出现在正文，不能用于文件名 |
 | 契约 | `MANIFEST.json`（项目根） | schema=1；每条漏洞一条记录；见 `templates/MANIFEST.json`；可选 `discovered_from`（种子 ID） |
 | 索引导航 | `README.md`、`INDEX.md`、`SHA256SUMS`、`MAP.tsv` | 唯一允许无 ID 的 `.md`（只做索引，不承载单条判定） |
 | 辅助脚本 | `scripts/`、`tools/`、`_helper.py` | 构建期使用，**交付前归档移出** |
@@ -69,7 +69,7 @@
 - 每个放 pcap 的目录（`evidence/` 及其子目录，如 `evidence/by-cve/`）必须有 `SHA256SUMS`，`sha256sum -c` 通过；
   目录下每个 `.pcap` 都必须在 `SHA256SUMS` 登记（反过来登记的文件必须存在）。不要 `.pcap.sha256` 单文件。
 - 每个 pcap 必须可解析且包数 >= 1（0 帧的空 pcap 不算证据）；解析器统一在 `scripts/vul_common.py`
-  （capinfos → tshark → 内置 pcap/pcapng 解析）。
+  （`pcap_probe` 单遍同时算 sha256/帧数/nonce；`pcap_packets` 兼容 CLI 仍优先 capinfos/tshark 再回退内置解析）。
 - `MANIFEST.json` 里的 `pcap_sha256` / `pcap_packets` 必须与实际文件一致（防证据被替换后清单陈旧）。
 - PASS 条目：PCAP 原始字节必须包含 manifest 的 `nonce`（`repro-verify.sh` 写入）；这是抓包与 PoC
   本次运行绑定的机制，找不到即 FAIL。
@@ -87,7 +87,8 @@ scripts/clean-delivery.sh <项目根> [--archive <目录>] [--dry-run] [--force]
   顶层 `*.md`、`SHA256SUMS`、`MANIFEST.json`。
 - 其余顶层条目（包括隐藏项 `.git`/`.env`/`.DS_Store` 等）整体 `mv` 进归档目录（所以可从归档找回）。
 - 同名归档已存在时报错；`--force` 先把旧归档改名为 `<name>.old.<ts>` 再移入。
-- 脚本结束时自动跑 `delivery-check.sh`，退出码与门禁一致。
+- 脚本结束时在进程内自动跑 9 项结构门禁（等价 `delivery-check.sh`），退出码与门禁一致并输出
+  `CLEAN_DELIVERY: PASS|FAIL`；clean 通过后无需重复跑 `delivery-check.sh`。
 
 **必须移出的**：
 - 所有 `.log` 文件（串口/内核 trace 等非 pcap 证据把原文引用进报告正文，不留附件）；
@@ -119,7 +120,8 @@ docker run -itdP "$IMG"
 ## 结构门禁（交付前必跑，非 0 不许宣称完成）
 
 ```bash
-scripts/delivery-check.sh <项目根>
+scripts/clean-delivery.sh <项目根>    # 推荐：归档后自动在进程内跑门禁
+scripts/delivery-check.sh <项目根>    # 单独门禁检查（clean 已包含，无需重复）
 ```
 
 共 9 项：

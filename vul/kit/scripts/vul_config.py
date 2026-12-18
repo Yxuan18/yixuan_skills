@@ -7,6 +7,11 @@ Layer order (later overrides earlier; nested dicts merge one level):
   3. ${XDG_CONFIG_HOME:-$HOME/.config}/vul/config.json  (per-machine override)
   4. $VUL_CONFIG (if set, path to a JSON file)
 
+Security note: layers 3/4 are the user's control plane. They must be regular
+files owned by the current user, not world-writable, and not inside a
+world-writable directory. The agent must not edit these files or set
+VUL_CONFIG/DELIVERY_ALLOW_FORBIDDEN inline (enforced by hooks/guard-bash.py).
+
 CLI:
   vul_config.py dump          print merged config as JSON
   vul_config.py get KEY       print a scalar (or JSON for list/dict)
@@ -15,7 +20,16 @@ CLI:
 """
 import json
 import os
+import re
+import stat
 import sys
+
+IMAGE_PREFIX_RE = re.compile(
+    r"^[A-Za-z0-9][A-Za-z0-9._-]*(?:/[A-Za-z0-9][A-Za-z0-9._-]*)*$"
+)
+CONTROL_ANY_RE = re.compile(r"[\x00-\x1f\x7f]")
+CONTROL_PROMPT_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+MAX_CONFIG_BYTES = 1024 * 1024
 
 DEFAULTS = {
     "image_prefix": "topsec",
@@ -77,15 +91,44 @@ def _plugin_root():
     return os.path.dirname(os.path.dirname(here))  # kit/scripts -> kit -> plugin root
 
 
-def config_paths():
-    paths = [os.path.join(_plugin_root(), "config.json")]
+def _config_entries():
+    """Return [(layer, path)] in merge order."""
+    entries = [("plugin", os.path.join(_plugin_root(), "config.json"))]
     xdg = os.environ.get("XDG_CONFIG_HOME") or os.path.join(
         os.path.expanduser("~"), ".config")
-    paths.append(os.path.join(xdg, "vul", "config.json"))
+    entries.append(("user", os.path.join(xdg, "vul", "config.json")))
     extra = os.environ.get("VUL_CONFIG")
     if extra:
-        paths.append(os.path.expanduser(extra))
-    return paths
+        entries.append(("env", os.path.expanduser(extra)))
+    return entries
+
+
+def config_paths():
+    return [p for _, p in _config_entries()]
+
+
+def _check_local_config_file(path, layer):
+    """Layers 3/4 are user control-plane files; reject unsafe ownership/modes."""
+    if layer == "plugin":
+        return
+    try:
+        st = os.stat(path)
+    except OSError as e:
+        raise SystemExit(f"✗ 无法读取配置文件: {path}: {e}")
+    if not stat.S_ISREG(st.st_mode):
+        raise SystemExit(f"✗ 配置文件必须是普通文件: {path}")
+    getuid = getattr(os, "getuid", None)
+    if getuid is not None and st.st_uid != getuid():
+        raise SystemExit(f"✗ 配置文件属主不是当前用户: {path}")
+    if st.st_mode & 0o002:
+        raise SystemExit(f"✗ 配置文件不得 world-writable: {path}")
+    parent = os.path.dirname(os.path.realpath(path)) or "."
+    try:
+        pst = os.stat(parent)
+        if stat.S_ISDIR(pst.st_mode) and (pst.st_mode & 0o002):
+            raise SystemExit(f"✗ 配置文件所在目录不得 world-writable: {parent}")
+    except OSError:
+        pass
 
 
 def _merge(base, overlay):
@@ -102,12 +145,19 @@ def _merge(base, overlay):
 
 def load_config():
     cfg = json.loads(json.dumps(DEFAULTS))
-    for p in config_paths():
-        if not os.path.isfile(p):
+    for layer, p in _config_entries():
+        if not os.path.exists(p):
             continue
+        if not os.path.isfile(p):
+            raise SystemExit(f"✗ 配置文件不是普通文件: {p}")
+        _check_local_config_file(p, layer)
         try:
+            if os.path.getsize(p) > MAX_CONFIG_BYTES:
+                raise SystemExit(f"✗ 配置文件过大（>{MAX_CONFIG_BYTES} 字节）: {p}")
             with open(p, encoding="utf-8") as f:
                 data = json.load(f)
+        except SystemExit:
+            raise
         except Exception as e:
             raise SystemExit(f"✗ 配置文件解析失败: {p}: {e}")
         if not isinstance(data, dict):
@@ -115,22 +165,40 @@ def load_config():
         cfg = _merge(cfg, data)
 
     prefix = cfg.get("image_prefix")
-    if not isinstance(prefix, str) or not prefix.strip():
-        raise SystemExit("✗ config: image_prefix 必须是非空字符串")
-    cfg["image_prefix"] = prefix.strip().strip("/")
+    if not isinstance(prefix, str):
+        raise SystemExit("✗ config: image_prefix 必须是字符串")
+    prefix = prefix.strip().strip("/")
+    if (not prefix or len(prefix) > 128 or ".." in prefix
+            or not IMAGE_PREFIX_RE.match(prefix)):
+        raise SystemExit(
+            "✗ config: image_prefix 非法（只允许字母数字._- 与 / 分段，"
+            "不得含 ..、不得以 / 结尾）"
+        )
+    cfg["image_prefix"] = prefix
 
     forb = cfg.get("forbidden_literals")
     if isinstance(forb, str):
         forb = [forb]
     if not isinstance(forb, list):
-        forb = []
-    forb = [str(x).strip() for x in forb if str(x).strip()]
-    if not forb:
-        forb = [cfg["image_prefix"]]
+        raise SystemExit("✗ config: forbidden_literals 必须是字符串或字符串数组")
+    clean_forb = []
+    for x in forb:
+        if not isinstance(x, str):
+            raise SystemExit("✗ config: forbidden_literals 只能包含字符串")
+        s = x.strip()
+        if not s:
+            continue
+        if len(s) > 200 or CONTROL_ANY_RE.search(s):
+            raise SystemExit("✗ config: forbidden_literals 条目不能含控制字符且长度 <= 200")
+        clean_forb.append(s)
+    if not clean_forb:
+        clean_forb = [cfg["image_prefix"]]
+    if len(clean_forb) > 64:
+        raise SystemExit("✗ config: forbidden_literals 最多 64 条")
     # de-duplicate case-insensitively, preserve order
     seen = set()
     dedup = []
-    for x in forb:
+    for x in clean_forb:
         k = x.casefold()
         if k not in seen:
             seen.add(k)
@@ -144,8 +212,20 @@ def load_config():
     if isinstance(inst, str):
         inst = [inst]
     if not isinstance(inst, list):
-        inst = []
-    agent["instructions"] = [str(x).strip() for x in inst if str(x).strip()]
+        raise SystemExit("✗ config: agent.instructions 必须是字符串或字符串数组")
+    clean_inst = []
+    for x in inst:
+        if not isinstance(x, str):
+            raise SystemExit("✗ config: agent.instructions 只能包含字符串")
+        s = x.strip()
+        if not s:
+            continue
+        if len(s) > 2000 or CONTROL_PROMPT_RE.search(s):
+            raise SystemExit("✗ config: agent.instructions 单条 <= 2000 字符且不得含控制字符")
+        clean_inst.append(s)
+    if len(clean_inst) > 32 or sum(len(x) for x in clean_inst) > 8000:
+        raise SystemExit("✗ config: agent.instructions 最多 32 条且总长 <= 8000")
+    agent["instructions"] = clean_inst
     try:
         agent["max_subagents"] = max(0, int(agent.get("max_subagents", 0)))
     except (TypeError, ValueError):
@@ -161,12 +241,19 @@ def load_config():
         cap["default_max_secs"] = 300
     cfg["capture"] = cap
 
-    exp = cfg.get("expand")
-    if not isinstance(exp, dict):
-        exp = {}
+    raw_exp = cfg.get("expand")
+    if isinstance(raw_exp, bool):
+        exp = {"enabled": raw_exp}
+    elif isinstance(raw_exp, dict):
+        exp = raw_exp
+    else:
+        raise SystemExit("✗ config: expand 必须是对象或布尔值")
     ed = DEFAULTS["expand"]
     # Lenient normalization: a bad expand value must never brick image/repro flows.
-    exp["enabled"] = _as_bool(exp.get("enabled"), ed["enabled"])
+    # `enabled` fails closed: an unparseable value must not silently enable expansion.
+    exp["enabled"] = (
+        _as_bool(exp.get("enabled"), False) if "enabled" in exp else ed["enabled"]
+    )
     exp["same_product_only"] = _as_bool(exp.get("same_product_only"), ed["same_product_only"])
     exp["av_network_only"] = _as_bool(exp.get("av_network_only"), ed["av_network_only"])
     exp["auto_reproduce"] = _as_bool(exp.get("auto_reproduce"), ed["auto_reproduce"])

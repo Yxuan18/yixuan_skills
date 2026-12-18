@@ -37,82 +37,180 @@ def generate_nonce():
     return "RV-" + secrets.token_hex(12)
 
 
-def _pcap_packets_builtin(path):
-    """Count packets in classic pcap or pcapng without external tools."""
+class _PcapCounter:
+    """Streaming packet counter for classic pcap and pcapng.
+
+    Consumes bytes fed from the single read pass used by pcap_probe; never
+    seeks backwards and keeps only tiny header buffers in memory.
+    """
+
+    def __init__(self):
+        self.state = "init"
+        self.buf = bytearray()
+        self.need = 24
+        self.endian = None
+        self.skip = 0
+        self.packets = 0
+        self.parsed = False
+
+    def feed(self, data):
+        i = 0
+        n = len(data)
+        while i < n and self.state != "stop":
+            if self.skip:
+                k = min(self.skip, n - i)
+                self.skip -= k
+                i += k
+                continue
+            if len(self.buf) < self.need:
+                take = min(self.need - len(self.buf), n - i)
+                self.buf.extend(data[i:i + take])
+                i += take
+                if len(self.buf) < self.need:
+                    break
+            if not self._consume_header():
+                self.state = "stop"
+                self.buf.clear()
+                return
+
+    def _consume_header(self):
+        buf = bytes(self.buf)
+        if self.state == "init":
+            if len(buf) < 24:
+                return False
+            magic = buf[:4]
+            if magic in (b"\xd4\xc3\xb2\xa1", b"\x4d\x3c\xb2\xa1"):
+                self.endian = "<"
+                self.parsed = True
+                self.state = "classic_rec"
+                self.need = 16
+                self.buf.clear()
+                return True
+            if magic in (b"\xa1\xb2\xc3\xd4", b"\xa1\xb2\x3c\x4d"):
+                self.endian = ">"
+                self.parsed = True
+                self.state = "classic_rec"
+                self.need = 16
+                self.buf.clear()
+                return True
+            if magic == b"\x0a\x0d\x0d\x0a":
+                bom = buf[8:12]
+                if bom == b"\x4d\x3c\x2b\x1a":
+                    self.endian = "<"
+                elif bom == b"\x1a\x2b\x3c\x4d":
+                    self.endian = ">"
+                else:
+                    return False
+                _, total = struct.unpack(self.endian + "II", buf[:8])
+                if total < 12 or total % 4 != 0:
+                    return False
+                self.parsed = True
+                # init consumed 24 bytes from the stream; skip the rest of SHB.
+                self.skip = max(total - 24, 0)
+                self.state = "pcapng_block"
+                self.need = 8
+                self.buf.clear()
+                return True
+            return False
+        if self.state == "classic_rec":
+            try:
+                _, _, incl, _ = struct.unpack(self.endian + "IIII", buf[:16])
+            except struct.error:
+                return False
+            if incl > (1 << 31):
+                return False
+            self.packets += 1
+            self.skip = incl
+            self.need = 16
+            self.buf.clear()
+            return True
+        if self.state == "pcapng_block":
+            if len(buf) < 8:
+                return False
+            btype, blen = struct.unpack(self.endian + "II", buf[:8])
+            if btype == 0x0A0D0D0A:
+                # Read BOM (4 more bytes) before deciding new endianness; the
+                # block length is encoded in the new section's endianness.
+                self.state = "pcapng_shb"
+                self.need = 12
+                return True
+            if blen < 12 or blen % 4 != 0:
+                return False
+            if btype in (6, 3):  # Enhanced Packet Block / Simple Packet Block
+                self.packets += 1
+            self.skip = blen - 8
+            self.need = 8
+            self.buf.clear()
+            return True
+        if self.state == "pcapng_shb":
+            if len(buf) < 12:
+                return False
+            bom = buf[8:12]
+            if bom == b"\x4d\x3c\x2b\x1a":
+                self.endian = "<"
+            elif bom == b"\x1a\x2b\x3c\x4d":
+                self.endian = ">"
+            else:
+                return False
+            _, blen = struct.unpack(self.endian + "II", buf[:8])
+            if blen < 12 or blen % 4 != 0:
+                return False
+            self.skip = blen - 12
+            self.state = "pcapng_block"
+            self.need = 8
+            self.buf.clear()
+            return True
+        return False
+
+
+def pcap_probe(path, needles=None):
+    """Single streaming pass: sha256 + packet count + raw-byte needle hits.
+
+    Returns {"sha256", "packets", "contains"} or None on open error.
+    packets is None if the file is not a parseable classic pcap/pcapng.
+    """
+    if needles is None:
+        needles = []
+    elif isinstance(needles, (str, bytes)):
+        needles = [needles]
+    scans = []
+    for orig in needles:
+        raw = orig if isinstance(orig, bytes) else str(orig).encode("utf-8")
+        scans.append([orig, raw, False, b""])
+    h = hashlib.sha256()
+    counter = _PcapCounter()
     try:
-        f = open(path, "rb")
+        with open(path, "rb") as f:
+            while True:
+                chunk = f.read(1 << 20)
+                if not chunk:
+                    break
+                h.update(chunk)
+                counter.feed(chunk)
+                for item in scans:
+                    orig, raw, found, tail = item
+                    if found or not raw:
+                        continue
+                    buf = tail + chunk
+                    if raw in buf:
+                        item[2] = True
+                        item[3] = b""
+                    else:
+                        ov = len(raw) - 1
+                        item[3] = buf[-ov:] if ov > 0 else b""
     except OSError:
         return None
-    with f:
-        head = f.read(24)
-        if len(head) < 24:
-            return None
-        magic = head[:4]
-        if magic in (b"\xd4\xc3\xb2\xa1", b"\x4d\x3c\xb2\xa1"):
-            endian = "<"
-        elif magic in (b"\xa1\xb2\xc3\xd4", b"\xa1\xb2\x3c\x4d"):
-            endian = ">"
-        else:
-            endian = None
-        if endian is not None:
-            n = 0
-            while True:
-                rec = f.read(16)
-                if len(rec) < 16:
-                    break
-                try:
-                    _, _, incl, _ = struct.unpack(endian + "IIII", rec)
-                except struct.error:
-                    break
-                if incl > (1 << 31):
-                    break
-                f.seek(incl, os.SEEK_CUR)
-                n += 1
-            return n
-        if magic == b"\x0a\x0d\x0d\x0a":  # pcapng Section Header Block
-            # Re-read from start and walk blocks.
-            f.seek(0)
-            first = f.read(12)
-            if len(first) < 12:
-                return None
-            bom = first[8:12]
-            if bom == b"\x4d\x3c\x2b\x1a":
-                endian = "<"
-            elif bom == b"\x1a\x2b\x3c\x4d":
-                endian = ">"
-            else:
-                return None
-            # First block header was 8 bytes + 4 bytes BOM; remaining bytes in
-            # the block are block_total_length - 12 (incl. trailing length).
-            _, total = struct.unpack(endian + "II", first[:8])
-            if total < 12 or total % 4 != 0:
-                return None
-            f.seek(total, os.SEEK_SET)
-            n = 0
-            while True:
-                bh = f.read(8)
-                if len(bh) < 8:
-                    break
-                btype, blen = struct.unpack(endian + "II", bh)
-                if blen < 12 or blen % 4 != 0:
-                    break
-                if btype == 0x0A0D0D0A:  # new section: update endianness
-                    body = f.read(4)
-                    if len(body) == 4:
-                        if body == b"\x4d\x3c\x2b\x1a":
-                            endian = "<"
-                        elif body == b"\x1a\x2b\x3c\x4d":
-                            endian = ">"
-                        else:
-                            return None
-                    f.seek(blen - 12, os.SEEK_CUR)
-                    continue
-                # Enhanced Packet Block (6) and Simple Packet Block (3) carry packets.
-                if btype in (6, 3):
-                    n += 1
-                f.seek(blen - 8, os.SEEK_CUR)
-            return n
-    return None
+    return {
+        "sha256": h.hexdigest(),
+        "packets": counter.packets if counter.parsed else None,
+        "contains": {orig: found for orig, raw, found, tail in scans},
+    }
+
+
+def _pcap_packets_builtin(path):
+    """Count packets in classic pcap or pcapng without external tools."""
+    res = pcap_probe(path)
+    return res["packets"] if res else None
 
 
 def pcap_packets(path):
@@ -183,7 +281,7 @@ def parse_sums(path):
 def _cli(argv):
     if len(argv) < 2:
         print("usage: vul_common.py <id-ere|nonce|pcap-packets|pcap-contains|"
-              "sums-get|sha256> ...", file=sys.stderr)
+              "pcap-probe|sums-get|sha256> ...", file=sys.stderr)
         return 2
     cmd = argv[1]
     if cmd == "id-ere":
@@ -209,6 +307,15 @@ def _cli(argv):
         if len(argv) != 4:
             return 2
         return 0 if pcap_contains(argv[2], argv[3]) else 1
+    if cmd == "pcap-probe":
+        if len(argv) < 3:
+            return 2
+        import json
+        res = pcap_probe(argv[2], argv[3:])
+        if res is None:
+            return 1
+        print(json.dumps(res, ensure_ascii=False))
+        return 0
     if cmd == "sums-get":
         if len(argv) != 4:
             return 2
