@@ -16,7 +16,9 @@ $KIT/                         # 本目录
 │   ├── lib.sh                # bash 公共函数（ID_ERE、pcap_packets、config 访问）
 │   ├── vul_common.py         # 唯一实现：ID 正则 / pcap(pcapng) 解析 / SHA256SUMS / nonce
 │   ├── vul_config.py         # 配置合并与读取（config.json + 用户配置 + $VUL_CONFIG）
-│   └── config.sh             # 配置查看入口
+│   ├── config.sh             # 配置查看入口
+│   ├── nvd_search.py         # NVD 关键词扩展检索：解析 + 筛选（同产品/版本优先/仅 AV:N）
+│   └── nvd-search.sh         # 扩展检索入口（expand.*，默认开启；fail-open）
 ├── templates/                # poc-template.py / REPORT-CVE.md / MANIFEST.json
 └── tests/run-tests.sh        # 对脚本与门禁的回归测试（含对抗性用例）
 ```

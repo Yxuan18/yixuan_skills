@@ -28,7 +28,8 @@
 | POC | `poc/cve-<id>.py` | 文件名必须含 ID；`_` 开头的辅助文件与 `__init__.py` 除外 |
 | PCAP | `evidence/CVE-<id>.pcap` | 文件名必须含 ID；**不要 `.pcap.sha256` 单文件** |
 | 文档 | `REPORT-CVE-<id>.md` 或 `docs/CVE-<id>.md` | 文件名必须含 ID |
-| 契约 | `MANIFEST.json`（项目根） | schema=1；每条漏洞一条记录；见 `templates/MANIFEST.json` |
+| 扩展候选文档 | `docs/CVE-<seed>-nvd-candidates.md` | 文件名必须含**种子** ID（`nvd-search.sh --write-doc` 提前校验）；被跳过/未尝试的候选 ID 只能出现在正文，不能用于文件名 |
+| 契约 | `MANIFEST.json`（项目根） | schema=1；每条漏洞一条记录；见 `templates/MANIFEST.json`；可选 `discovered_from`（种子 ID） |
 | 索引导航 | `README.md`、`INDEX.md`、`SHA256SUMS`、`MAP.tsv` | 唯一允许无 ID 的 `.md`（只做索引，不承载单条判定） |
 | 辅助脚本 | `scripts/`、`tools/`、`_helper.py` | 构建期使用，**交付前归档移出** |
 
@@ -56,7 +57,7 @@
 - 顶层：`schema`=1、`software`/`version` 非空、`image.digest` 为 `sha256:<64 位小写 hex>`。
 - 每条 CVE：`id` / `title`（非空）/ `verdict`（PASS|FAIL|UNVERIFIED）/ `evidence`（非空）/ `poc` / `report`；
   `PASS` 还必须有 `pcap`、`pcap_sha256`、`pcap_packets`（>=1 整数）、`nonce`（8-128 位 `[A-Za-z0-9._-]`，
-  且 PCAP 原始字节中能找到它）。
+  且 PCAP 原始字节中能找到它）。扩展发现的条目可带可选 `discovered_from: "<种子 CVE>"`，门禁忽略额外字段。
 - 文件与清单双向对应：磁盘上出现的每个 ID 都要登记；登记的文件必须存在，且文件名含该条目的 ID；
   报告里的 `复现结果：<VERDICT>` 必须与 MANIFEST 一致，不能残留模板占位符。
 - 骨架生成：`scripts/status.sh <项目根> --init`（全部 UNVERIFIED，必须逐条核实改写；会递归扫描 `evidence/by-cve/`）。

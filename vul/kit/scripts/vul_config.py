@@ -34,7 +34,42 @@ DEFAULTS = {
     "capture": {
         "default_max_secs": 300,
     },
+    "expand": {
+        "enabled": True,
+        "query_url": (
+            "https://nvd.nist.gov/vuln/search"
+            "?sortOrder=5&sortDirection=2&keyword={keyword}&resultType=records"
+        ),
+        "keyword": "",
+        "max_candidates": 5,
+        "same_product_only": True,
+        "av_network_only": True,
+        "auto_reproduce": True,
+        "timeout_secs": 30,
+    },
 }
+
+
+def _as_bool(v, default):
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, (int, float)):
+        return bool(v)
+    if isinstance(v, str):
+        s = v.strip().casefold()
+        if s in ("1", "true", "yes", "on"):
+            return True
+        if s in ("0", "false", "no", "off"):
+            return False
+    return default
+
+
+def _as_int(v, default, lo, hi):
+    try:
+        n = int(v)
+    except (TypeError, ValueError):
+        return default
+    return max(lo, min(hi, n))
 
 
 def _plugin_root():
@@ -125,6 +160,27 @@ def load_config():
     except (TypeError, ValueError):
         cap["default_max_secs"] = 300
     cfg["capture"] = cap
+
+    exp = cfg.get("expand")
+    if not isinstance(exp, dict):
+        exp = {}
+    ed = DEFAULTS["expand"]
+    # Lenient normalization: a bad expand value must never brick image/repro flows.
+    exp["enabled"] = _as_bool(exp.get("enabled"), ed["enabled"])
+    exp["same_product_only"] = _as_bool(exp.get("same_product_only"), ed["same_product_only"])
+    exp["av_network_only"] = _as_bool(exp.get("av_network_only"), ed["av_network_only"])
+    exp["auto_reproduce"] = _as_bool(exp.get("auto_reproduce"), ed["auto_reproduce"])
+    exp["max_candidates"] = _as_int(exp.get("max_candidates"), ed["max_candidates"], 0, 50)
+    exp["timeout_secs"] = _as_int(exp.get("timeout_secs"), ed["timeout_secs"], 1, 120)
+    qurl = exp.get("query_url")
+    if not isinstance(qurl, str) or not qurl.strip():
+        qurl = ed["query_url"]
+    exp["query_url"] = qurl.strip()
+    kw = exp.get("keyword")
+    if not isinstance(kw, str):
+        kw = ""
+    exp["keyword"] = kw.strip()
+    cfg["expand"] = exp
     return cfg
 
 

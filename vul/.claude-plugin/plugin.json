@@ -1,6 +1,6 @@
 {
   "name": "vul",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "漏洞复现全流程插件：一个 agent 负责构建可复现 Docker 环境、抓包取证（nonce 绑定）、PoC 严格判读、MANIFEST 交付门禁与归档清理。",
   "author": {
     "name": "kali"

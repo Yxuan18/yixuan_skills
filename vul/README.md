@@ -12,6 +12,11 @@
   （`agent.instructions` / `agent.max_subagents`，例如
   `You may launch up to 5 sub-agents, depending on the nature of the task.`）。
   详见 `kit/references/config.md`；也可在 `~/.config/vul/config.json` 或 `$VUL_CONFIG` 覆盖。
+- **扩展复现（默认开启，`expand.*`）**：本轮只给一个 CVE 种子并复现完成后，若目标环境可用，
+  自动用 `nvd-search.sh` 到 NVD 按关键词检索（默认 URL 见 `config.json` 的 `expand.query_url`），
+  筛选「同产品 + 版本匹配优先 + 仅 AV:N」的候选（默认上限 `expand.max_candidates=5`），
+  逐条串行走同样的复现/取证/门禁流程；候选记录在 `docs/CVE-<seed>-nvd-candidates.md`。
+  环境不可用或检索失败会跳过并如实写明（fail-open）；`expand.enabled=false` 可整体关闭。
 
 ## 安装到新机器
 
@@ -92,7 +97,7 @@ vul/
 ├── .claude-plugin/
 │   ├── plugin.json          # 插件清单（name=vul，version，description，author，license）
 │   └── marketplace.json     # 本仓库同时是 marketplace（source: ./）
-├── config.json              # 插件配置（image_prefix/forbidden_literals/registry_mirror/agent.instructions...）
+├── config.json              # 插件配置（image_prefix/forbidden_literals/registry_mirror/agent/expand...）
 ├── hooks/
 │   ├── hooks.json           # PreToolUse 护栏（Bash 红线命令拦截）
 │   └── guard-bash.py

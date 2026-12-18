@@ -75,7 +75,8 @@ if have_cmd python3; then
     prefix=$(python3 "$SELF_DIR/vul_config.py" get image_prefix 2>/dev/null || echo "?")
     forbidden=$(python3 "$SELF_DIR/vul_config.py" forbidden 2>/dev/null | tr '\n' ',' | sed 's/,$//')
     mirror=$(python3 "$SELF_DIR/vul_config.py" get registry_mirror 2>/dev/null || echo "?")
-    row ok config "image_prefix=$prefix forbidden=$forbidden registry_mirror=$mirror"
+    expand=$(python3 "$SELF_DIR/vul_config.py" get expand.enabled 2>/dev/null || echo "?")
+    row ok config "image_prefix=$prefix forbidden=$forbidden registry_mirror=$mirror expand=$expand"
   else
     row fail config "配置文件解析失败：$(printf '%s' "$cfg_out" | head -1)"
   fi

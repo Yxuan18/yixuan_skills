@@ -14,5 +14,15 @@
   },
   "capture": {
     "default_max_secs": 300
+  },
+  "expand": {
+    "enabled": true,
+    "query_url": "https://nvd.nist.gov/vuln/search?sortOrder=5&sortDirection=2&keyword={keyword}&resultType=records",
+    "keyword": "",
+    "max_candidates": 5,
+    "same_product_only": true,
+    "av_network_only": true,
+    "auto_reproduce": true,
+    "timeout_secs": 30
   }
 }

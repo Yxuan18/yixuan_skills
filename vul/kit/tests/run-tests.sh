@@ -4,7 +4,8 @@
 # vul kit 的回归 + 对抗性测试（不访问外网，不改宿主网络）。
 # 覆盖：delivery-check 9 项门禁的正反例、repro-verify 严格判读/nonce 绑定/证据校验、
 #       capture-pcap 参数/0 帧 fail-closed/本地 lo 抓包/归档、clean-delivery、status、
-#       config、hooks guard、docker 脚本参数与 mock、pcapng 解析、--help 约定。
+#       config、hooks guard、docker 脚本参数与 mock、pcapng 解析、--help 约定、
+#       nvd-search 扩展检索（fixture 离线：筛选/优先级/上限/降级/幂等/文档）。
 # 末行：TESTS: PASS n/n 或 TESTS: FAIL
 set -uo pipefail
 SELF_DIR=$(cd "$(dirname "$0")" && pwd)
@@ -61,6 +62,8 @@ fi
 
 # 隔离用户配置与测试 nonce（不要受 ~/.config/vul 或外层环境影响）
 unset VUL_CONFIG DELIVERY_ALLOW_FORBIDDEN DELIVERY_ALLOW_TOPSEC || true
+unset VUL_NVD_FIXTURE_HTML VUL_NVD_FIXTURE_API_DETAIL VUL_NVD_FIXTURE_API_SEARCH NVD_API_KEY || true
+export VUL_NVD_OFFLINE=1
 export XDG_CONFIG_HOME="$T/xdg"
 mkdir -p "$XDG_CONFIG_HOME"
 TEST_NONCE="RV-TEST-NONCE-0001"
@@ -73,7 +76,9 @@ cat > "$T/test-config.json" <<'JSON'
   "registry_mirror": "docker.1ms.run",
   "proxy": {"probe_url": "https://www.google.com", "probe_proxy": "http://127.0.0.1:7890"},
   "agent": {"max_subagents": 0, "instructions": []},
-  "capture": {"default_max_secs": 300}
+  "capture": {"default_max_secs": 300},
+  "expand": {"enabled": true, "max_candidates": 5, "same_product_only": true,
+             "av_network_only": true, "auto_reproduce": true, "timeout_secs": 30}
 }
 JSON
 export VUL_CONFIG="$T/test-config.json"
@@ -184,7 +189,7 @@ CVE="CVE-2026-900001"
 LOW="cve-2026-900001"
 
 echo "== 1. 脚本 --help / bash -n / 用法约定 =="
-for s in preflight delivery-check repro-verify capture-pcap verify-image export-image run-app analyze-image clean-delivery status config; do
+for s in preflight delivery-check repro-verify capture-pcap verify-image export-image run-app analyze-image clean-delivery status config nvd-search; do
   run "$S/$s.sh" --help
   assert_rc "$s.sh --help 退出 0" 0
 done
@@ -195,7 +200,7 @@ for f in "$S"/*.sh "$KIT_DIR/tests/run-tests.sh" "$PLUGIN_ROOT/hooks/guard-bash.
     FAIL=$((FAIL+1)); echo "  [FAIL] 语法检查 $(basename "$f")"
   fi
 done
-for py in "$S"/vul_common.py "$S"/vul_config.py "$S"/../templates/poc-template.py "$PLUGIN_ROOT/hooks/guard-bash.py"; do
+for py in "$S"/vul_common.py "$S"/vul_config.py "$S"/nvd_search.py "$S"/../templates/poc-template.py "$PLUGIN_ROOT/hooks/guard-bash.py"; do
   if python3 -c 'import sys; compile(open(sys.argv[1]).read(), sys.argv[1], "exec")' "$py" 2>/dev/null; then
     PASS=$((PASS+1)); echo "  [ok]   python 语法 $(basename "$py")"
   else
@@ -232,6 +237,29 @@ run env VUL_CONFIG="$T/cfg_acme.json" "$S/config.sh" show
 assert_out "config show 含自指令" "You may launch up to 5 sub-agents"
 run env VUL_CONFIG="$T/cfg_acme.json" "$S/config.sh" forbidden
 assert_out "forbidden 默认跟随 image_prefix" "acme"
+run "$S/config.sh" get expand.enabled
+assert_out "expand.enabled 默认开启" "True"
+run "$S/config.sh" get expand.max_candidates
+assert_out "expand.max_candidates 默认 5" "5"
+if python3 - "$PLUGIN_ROOT/config.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+e = d.get("expand") or {}
+assert e.get("enabled") is True, e
+assert e.get("max_candidates") == 5, e
+assert "keyword={keyword}" in e.get("query_url", ""), e
+assert "sortOrder=5" in e.get("query_url", "") and "sortDirection=2" in e.get("query_url", ""), e
+assert e.get("same_product_only") is True and e.get("av_network_only") is True, e
+PY
+then PASS=$((PASS+1)); echo "  [ok]   插件 config.json expand 默认值"
+else FAIL=$((FAIL+1)); echo "  [FAIL] 插件 config.json expand 默认值"; fi
+cat > "$T/cfg_expand_bad.json" <<'JSON'
+{"expand":{"enabled":"yes","max_candidates":999,"timeout_secs":0,"keyword":123}}
+JSON
+run env VUL_CONFIG="$T/cfg_expand_bad.json" "$S/config.sh" get expand.max_candidates
+assert_out "expand.max_candidates 越界被钳制到 50" "50"
+run env VUL_CONFIG="$T/cfg_expand_bad.json" "$S/config.sh" get expand.timeout_secs
+assert_out "expand.timeout_secs 越界钳制到 1" "1"
 
 echo "== 3. delivery-check 正例 =="
 gen "$T/g_ok" "$CVE"
@@ -849,6 +877,280 @@ assert_out "export-image 输出 PASS" "EXPORT_IMAGE: PASS"
 echo "== 10. preflight 输出哨兵 =="
 run "$S/preflight.sh" --profile image
 assert_out "preflight 打印哨兵" "PREFLIGHT:"
+
+echo "== 11. nvd-search 扩展检索（fixture 离线） =="
+mkdir -p "$T/nvdfix"
+python3 - "$T/nvdfix" <<'PY'
+import json, os, sys
+d = sys.argv[1]
+seed_id = "CVE-2026-900001"
+AV_N = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"
+AV_A = "CVSS:3.1/AV:A/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"
+
+def mk(cid, product="dir-816l_firmware", version="2.06b01",
+       vector=AV_N, score=9.8, published="2026-01-05T10:00:00.000",
+       status="Analyzed", rng=None):
+    cve = {"id": cid, "published": published, "vulnStatus": status,
+           "descriptions": [{"lang": "en", "value": f"Noise {product} {version}"}]}
+    if vector is not None:
+        cve["metrics"] = {"cvssMetricV31": [{"type": "Primary", "cvssData": {
+            "baseScore": score, "baseSeverity": "CRITICAL", "vectorString": vector}}]}
+    cm = {"vulnerable": True,
+          "criteria": f"cpe:2.3:o:dlink:{product}:{version}:*:*:*:*:*:*:*"}
+    if rng:
+        cm.update(rng)
+    cve["configurations"] = [{"nodes": [{"operator": "OR", "cpeMatch": [cm]}]}]
+    return {"cve": cve}
+
+records = [
+    mk("CVE-2026-910001", published="2026-01-05T10:00:00.000"),
+    mk("CVE-2026-910002", version="*", published="2026-01-09T10:00:00.000",
+       rng={"versionStartIncluding": "2.00", "versionEndIncluding": "2.06b01"}),
+    mk("CVE-2026-910003", version="2.06b02", published="2026-01-04T10:00:00.000"),
+    mk("CVE-2026-910004", version="*", published="2026-01-08T10:00:00.000"),
+    mk("CVE-2026-910005", vector=AV_A, published="2026-01-06T10:00:00.000"),
+    mk("CVE-2026-910006", vector=None, published="2026-01-07T10:00:00.000"),
+    mk("CVE-2026-910007", product="dir-300_firmware", published="2026-01-02T10:00:00.000"),
+    mk("CVE-2026-910008", published="2026-01-01T10:00:00.000", status="Rejected"),
+    mk("CVE-2026-910009", published="2026-01-10T10:00:00.000"),
+    mk("CVE-2026-910010", published="2026-01-03T10:00:00.000"),
+    mk("CVE-2026-910011", published="2026-01-07T10:00:00.000"),
+    mk("CVE-2026-910012", published="2026-01-01T12:00:00.000"),
+    mk("CVE-2026-910099", published="2026-12-31T10:00:00.000"),
+]
+seed = mk(seed_id, published="2025-12-01T00:00:00.000")
+search_items = [seed, records[12], records[8], records[10], records[11], records[6],
+                records[7], records[5], records[4], records[2], records[3], records[1],
+                records[0], records[9]]
+json.dump({"vulnerabilities": search_items},
+          open(os.path.join(d, "search.json"), "w"), indent=2)
+json.dump({"vulnerabilities": [seed]},
+          open(os.path.join(d, "seed.json"), "w"), indent=2)
+json.dump({"vulnerabilities": []},
+          open(os.path.join(d, "empty.json"), "w"), indent=2)
+open(os.path.join(d, "empty.html"), "w").write("<html><body>No results</body></html>")
+web_ids = ["CVE-2026-910007", "CVE-2026-910005", "CVE-2026-910004",
+           "CVE-2026-910002", "CVE-2026-910001", "CVE-2026-910003",
+           "CVE-2026-910006", "CVE-2026-910008", "CVE-2026-910009",
+           "CVE-2026-910012", "CVE-2026-910010", "CVE-2026-910011",
+           "cve-2026-910013", "CVE-2026-910001", seed_id]
+parts = ["<html><body>"]
+for i, cid in enumerate(web_ids):
+    href = f"/vuln/detail/{cid}" if i % 2 == 0 else f"https://nvd.nist.gov/vuln/detail/{cid}?x=1"
+    parts.append(f'<a href="{href}">{cid}</a>')
+parts.append('<a href="https://example.com/vuln/detail/CVE-2026-910098">external</a>')
+parts.append("</body></html>")
+open(os.path.join(d, "search.html"), "w").write("\n".join(parts))
+PY
+
+gen "$T/nvdproj" "$CVE"
+python3 - "$T/nvdproj/MANIFEST.json" <<'PY'
+import json, sys
+p = sys.argv[1]
+m = json.load(open(p, encoding="utf-8"))
+m["software"] = "D-Link DIR-816L"
+m["version"] = "2.06b01"
+m["cves"].append({"id": "CVE-2026-910009", "title": "existing", "verdict": "FAIL",
+                  "evidence": "existing", "poc": "poc/x.py", "report": "REPORT-x.md"})
+json.dump(m, open(p, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+PY
+
+NFX() {
+  env VUL_NVD_FIXTURE_HTML="$T/nvdfix/search.html" \
+      VUL_NVD_FIXTURE_API_DETAIL="$T/nvdfix/seed.json" \
+      VUL_NVD_FIXTURE_API_SEARCH="$T/nvdfix/search.json" "$@"
+}
+check_py() {
+  local desc="$1" code="$2" data="$3"
+  if printf '%s' "$data" | python3 -c "$code" 2>/dev/null; then
+    PASS=$((PASS+1)); echo "  [ok]   $desc"
+  else
+    FAIL=$((FAIL+1)); echo "  [FAIL] $desc"
+    printf '%s\n' "$data" | head -c 500 | sed 's/^/         /'; echo
+  fi
+}
+
+cat > "$T/cfg_expand_off.json" <<'JSON'
+{"expand":{"enabled":false}}
+JSON
+run env VUL_CONFIG="$T/cfg_expand_off.json" "$S/nvd-search.sh" --seed "$CVE" --project "$T/nvdproj"
+assert_rc "expand.enabled=false → 0 SKIPPED" 0
+assert_out "SKIPPED disabled 哨兵" "NVD_SEARCH: SKIPPED disabled"
+
+run "$S/nvd-search.sh" --seed GHSA-abcd-1234-efgh
+assert_rc "非 CVE 种子 → 2" 2
+
+cat > "$T/cfg_expand_noph.json" <<'JSON'
+{"expand":{"query_url":"https://nvd.nist.gov/vuln/search?keyword=fixed"}}
+JSON
+run env VUL_CONFIG="$T/cfg_expand_noph.json" VUL_NVD_FIXTURE_API_DETAIL="$T/nvdfix/seed.json" \
+  "$S/nvd-search.sh" --seed "$CVE" --project "$T/nvdproj"
+assert_rc "query_url 缺占位符 → 2" 2
+assert_out "提示缺少占位符" "占位符"
+
+cat > "$T/cfg_expand_badhost.json" <<'JSON'
+{"expand":{"query_url":"https://evil.example/vuln/search?keyword={keyword}"}}
+JSON
+run env VUL_CONFIG="$T/cfg_expand_badhost.json" VUL_NVD_FIXTURE_API_DETAIL="$T/nvdfix/seed.json" \
+  "$S/nvd-search.sh" --seed "$CVE" --project "$T/nvdproj"
+assert_rc "非白名单 host → 1 FAIL" 1
+assert_out "提示 host 白名单" "白名单"
+
+run "$S/nvd-search.sh" --seed "$CVE" --write-doc "$T/nvdproj/docs/wrong-name.md"
+assert_rc "--write-doc 文件名不含种子 ID → 2" 2
+
+JSON_OUT=$(NFX "$S/nvd-search.sh" --seed "$CVE" --project "$T/nvdproj" --json \
+  --out "$T/nvdproj/work/nvd-search.json" \
+  --write-doc "$T/nvdproj/docs/CVE-2026-900001-nvd-candidates.md" 2>/dev/null)
+JRC=$?
+if [ "$JRC" -ne 0 ]; then
+  FAIL=$((FAIL+1)); echo "  [FAIL] nvd-search --json 完整运行 (rc=$JRC)"
+  printf '%s\n' "$JSON_OUT" | head -c 500 | sed 's/^/         /'; echo
+else
+  PASS=$((PASS+1)); echo "  [ok]   nvd-search --json 完整运行"
+fi
+check_py "纯 JSON 且筛选/优先级/上限/原因全部正确" '
+import json, sys
+d = json.load(sys.stdin)
+assert d["status"] == "OK", d
+assert d["channel"] == "web", d
+assert d["keyword"] == "dir-816l", d
+assert d["keyword_source"] == "cpe", d
+assert "keyword=dir-816l" in d["query_url"], d["query_url"]
+assert "sortOrder=5" in d["query_url"] and "sortDirection=2" in d["query_url"], d["query_url"]
+assert d["total_found"] == 14, d["total_found"]
+assert len(d["candidates"]) == 13, len(d["candidates"])
+assert d["selected"] == ["CVE-2026-910002","CVE-2026-910001","CVE-2026-910012",
+                         "CVE-2026-910010","CVE-2026-910011"], d["selected"]
+by = {c["id"]: c for c in d["candidates"]}
+assert "CVE-2026-910099" not in by, "api-only ID leaked into web channel"
+assert "CVE-2026-900001" not in by, "seed listed as candidate"
+assert by["CVE-2026-910007"]["reason"] == "other-product"
+assert by["CVE-2026-910005"]["reason"] == "av-not-network"
+assert by["CVE-2026-910003"]["reason"] == "version-mismatch"
+assert by["CVE-2026-910006"]["reason"] == "no-cvss"
+assert by["CVE-2026-910008"]["reason"] == "rejected"
+assert by["CVE-2026-910009"]["reason"] == "already-present"
+assert by["CVE-2026-910013"]["reason"] == "no-api-record"
+assert by["CVE-2026-910004"]["reason"] == "over-limit"
+assert by["CVE-2026-910004"]["priority"] == 2
+assert by["CVE-2026-910004"]["version_match"] == "unknown"
+assert by["CVE-2026-910002"]["version_match"] == "match"
+assert by["CVE-2026-910002"]["reason"] == "same-product,av:N,version=match"
+assert d["sentinel"] == "NVD_SEARCH: OK found=14 selected=5 channel=web keyword=dir-816l", d["sentinel"]
+' "$JSON_OUT"
+
+assert_file "--out 写出 JSON" "$T/nvdproj/work/nvd-search.json"
+assert_file "--write-doc 写出候选文档" "$T/nvdproj/docs/CVE-2026-900001-nvd-candidates.md"
+run grep -F "CVE-2026-910013" "$T/nvdproj/docs/CVE-2026-900001-nvd-candidates.md"
+assert_rc "候选文档含跳过候选 ID（正文）" 0
+run grep -F "over-limit" "$T/nvdproj/docs/CVE-2026-900001-nvd-candidates.md"
+assert_out "候选文档记录 over-limit 原因" "over-limit"
+
+run NFX "$S/nvd-search.sh" --seed "$CVE" --project "$T/nvdproj"
+assert_rc "人类模式 → 0" 0
+assert_out "人类模式末行 OK 哨兵" "NVD_SEARCH: OK found=14 selected=5 channel=web keyword=dir-816l"
+assert_out "人类模式打印跳过原因" "version-mismatch"
+
+KW_OUT=$(NFX "$S/nvd-search.sh" --seed "$CVE" --project "$T/nvdproj" --keyword "D-Link DIR-816L" --json 2>/dev/null)
+check_py "关键词 URL 编码（+ 号）且来源=arg" '
+import json, sys
+d = json.load(sys.stdin)
+assert d["status"] == "OK" and d["keyword_source"] == "arg", d
+assert d["keyword"] == "D-Link DIR-816L", d
+assert "keyword=D-Link+DIR-816L" in d["query_url"], d["query_url"]
+' "$KW_OUT"
+
+MAX_OUT=$(NFX "$S/nvd-search.sh" --seed "$CVE" --project "$T/nvdproj" --max 2 --json 2>/dev/null)
+check_py "--max 2 只选前 2 个匹配版本，其余 over-limit" '
+import json, sys
+d = json.load(sys.stdin)
+assert d["selected"] == ["CVE-2026-910002","CVE-2026-910001"], d["selected"]
+by = {c["id"]: c for c in d["candidates"]}
+assert by["CVE-2026-910012"]["reason"] == "over-limit", by["CVE-2026-910012"]
+assert by["CVE-2026-910004"]["reason"] == "over-limit", by["CVE-2026-910004"]
+assert d["sentinel"].startswith("NVD_SEARCH: OK found=14 selected=2 channel=web"), d["sentinel"]
+' "$MAX_OUT"
+
+API_OUT=$(env VUL_NVD_FIXTURE_HTML=- VUL_NVD_FIXTURE_API_DETAIL="$T/nvdfix/seed.json" \
+  VUL_NVD_FIXTURE_API_SEARCH="$T/nvdfix/search.json" \
+  "$S/nvd-search.sh" --seed "$CVE" --project "$T/nvdproj" --json 2>/dev/null)
+check_py "网页失败降级 API keywordSearch（published 倒序）" '
+import json, sys
+d = json.load(sys.stdin)
+assert d["status"] == "OK", d
+assert d["channel"] == "api", d
+assert d["selected"] == ["CVE-2026-910099","CVE-2026-910002","CVE-2026-910011",
+                         "CVE-2026-910001","CVE-2026-910010"], d["selected"]
+assert d["sentinel"].startswith("NVD_SEARCH: OK found=14 selected=5 channel=api keyword=dir-816l"), d["sentinel"]
+' "$API_OUT"
+
+run env VUL_NVD_FIXTURE_HTML="$T/nvdfix/empty.html" \
+  VUL_NVD_FIXTURE_API_DETAIL="$T/nvdfix/seed.json" \
+  VUL_NVD_FIXTURE_API_SEARCH="$T/nvdfix/empty.json" \
+  "$S/nvd-search.sh" --seed "$CVE" --project "$T/nvdproj"
+assert_rc "零结果 → 0 EMPTY" 0
+assert_out "EMPTY 哨兵" "NVD_SEARCH: EMPTY keyword=dir-816l"
+
+run env -u VUL_NVD_FIXTURE_HTML -u VUL_NVD_FIXTURE_API_DETAIL -u VUL_NVD_FIXTURE_API_SEARCH \
+  "$S/nvd-search.sh" --seed "$CVE" --project "$T/nvdproj" --keyword dir-816l
+assert_rc "双通道离线/不可用 → 1 FAIL" 1
+assert_out "FAIL 哨兵（fail-open 由 agent 处理）" "NVD_SEARCH: FAIL"
+
+cat > "$T/cfg_expand_relax.json" <<'JSON'
+{"expand":{"same_product_only":false}}
+JSON
+RELAX_OUT=$(env VUL_CONFIG="$T/cfg_expand_relax.json" \
+  VUL_NVD_FIXTURE_HTML="$T/nvdfix/search.html" \
+  VUL_NVD_FIXTURE_API_DETAIL="$T/nvdfix/seed.json" \
+  VUL_NVD_FIXTURE_API_SEARCH="$T/nvdfix/search.json" \
+  "$S/nvd-search.sh" --seed "$CVE" --project "$T/nvdproj" --json 2>/dev/null)
+check_py "same_product_only=false 不做产品过滤（仍仅 AV:N）" '
+import json, sys
+d = json.load(sys.stdin)
+assert d["status"] == "OK", d
+assert d["selected"][0] == "CVE-2026-910007", d["selected"]
+by = {c["id"]: c for c in d["candidates"]}
+assert by["CVE-2026-910007"]["reason"].startswith("product-unfiltered,av:N"), by["CVE-2026-910007"]
+assert by["CVE-2026-910005"]["reason"] == "av-not-network", by["CVE-2026-910005"]
+assert len(d["selected"]) == 5, d["selected"]
+' "$RELAX_OUT"
+
+# 多 CVE 交付 + 候选文档 + discovered_from 仍通过门禁（跳过 ID 只在正文）
+gen "$T/g_multi" "$CVE"
+gen "$T/g_multi2" "CVE-2026-910001"
+cp "$T/g_multi2/poc/cve-2026-910001.py" "$T/g_multi/poc/"
+cp "$T/g_multi2/REPORT-CVE-2026-910001.md" "$T/g_multi/"
+cp "$T/g_multi2/evidence/CVE-2026-910001.pcap" "$T/g_multi/evidence/"
+python3 - "$T/g_multi" "$T/g_multi2" <<'PY'
+import hashlib, json, os, sys
+t1, t2 = sys.argv[1], sys.argv[2]
+m1 = json.load(open(os.path.join(t1, "MANIFEST.json"), encoding="utf-8"))
+m2 = json.load(open(os.path.join(t2, "MANIFEST.json"), encoding="utf-8"))
+e = dict(m2["cves"][0])
+e["discovered_from"] = "CVE-2026-900001"
+m1["cves"].append(e)
+json.dump(m1, open(os.path.join(t1, "MANIFEST.json"), "w", encoding="utf-8"),
+          ensure_ascii=False, indent=2)
+ev = os.path.join(t1, "evidence")
+lines = []
+for fn in sorted(os.listdir(ev)):
+    if fn.endswith(".pcap"):
+        h = hashlib.sha256(open(os.path.join(ev, fn), "rb").read()).hexdigest()
+        lines.append(f"{h}  {fn}")
+open(os.path.join(ev, "SHA256SUMS"), "w").write("\n".join(lines) + "\n")
+PY
+mkdir -p "$T/g_multi/docs"
+cat > "$T/g_multi/docs/CVE-2026-900001-nvd-candidates.md" <<'MD'
+# CVE-2026-900001 —— NVD 关键词扩展检索
+| CVE | 处理 | 原因 |
+|---|---|---|
+| CVE-2026-910001 | selected | same-product,av:N,version=match |
+| CVE-2026-999999 | skipped | other-product |
+MD
+run "$S/delivery-check.sh" "$T/g_multi"
+assert_rc "多 CVE + 候选文档 + discovered_from → 0" 0
+assert_out "多 CVE 门禁 PASS" "DELIVERY_CHECK: PASS"
 
 echo
 TOTAL=$((PASS + FAIL))
