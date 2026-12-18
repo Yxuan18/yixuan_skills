@@ -1,0 +1,40 @@
+{
+  "schemaVersion": 2,
+  "enabled": true,
+  "enforceOnTaskCompleted": false,
+  "blockCommitWithoutFreshGate": false,
+  "staleGateAction": "deny",
+  "gateFreshnessMinutes": 120,
+  "smartStaleness": true,
+  "bypassEnv": "TDD_GUARD_BYPASS",
+  "preflightCommand": "",
+  "lanes": [
+    {
+      "name": "mitre-cve-request",
+      "description": "mitre-cve-request 离线单元测试（unittest）",
+      "command": "uv run python -m unittest discover -s mitre-cve-request/tests -v",
+      "gateOn": ["taskCompleted", "commit"],
+      "coverage": "none",
+      "probeCommand": "uv run python -c 'import unittest; from unittest import TestSuite; s=unittest.TestLoader().discover(\"mitre-cve-request/tests\"); flat=lambda x: [y for t in x for y in (flat(t) if isinstance(t, TestSuite) else [t])]; ts=flat(s); print(*[t.id() for t in ts], sep=chr(10)); print(\"TESTS_FOUND:\", len(ts))'",
+      "timeoutMs": 120000
+    },
+    {
+      "name": "vul-kit",
+      "description": "vul 插件回归/对抗测试（bash）",
+      "command": "bash vul/kit/tests/run-tests.sh",
+      "gateOn": ["commit"],
+      "coverage": "none",
+      "timeoutMs": 600000
+    }
+  ],
+  "coverageThresholds": {
+    "lines": 0,
+    "functions": 0,
+    "branches": 0,
+    "statements": 0
+  },
+  "coverageMode": "absolute",
+  "requireMutation": true,
+  "mutationCommand": "uv run mutmut run",
+  "mutationGateOn": ["push"]
+}

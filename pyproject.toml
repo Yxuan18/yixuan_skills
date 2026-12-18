@@ -19,3 +19,13 @@ pcap-generator = [
 
 [tool.uv]
 package = false
+
+[tool.mutmut]
+source_paths = ["mitre-cve-request/scripts"]
+also_copy = ["mitre-cve-request/tests", "mitre-cve-request/data"]
+pytest_add_cli_args_test_selection = ["mitre-cve-request/tests"]
+
+[dependency-groups]
+dev = [
+    "mutmut>=3.10.0",
+]

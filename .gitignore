@@ -40,3 +40,10 @@ requirements-test.txt
 
 # nlpm generated artifacts
 .claude/nlpm-history.json
+
+# tdd-guardian generated artifacts
+.claude/tdd-guardian/state.json
+.claude/tdd-guardian/receipts.json
+
+# mutmut generated artifacts
+mutants/
