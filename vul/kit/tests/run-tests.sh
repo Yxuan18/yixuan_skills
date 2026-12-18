@@ -1088,6 +1088,41 @@ check_py() {
   fi
 }
 
+# 应用关键词回退 fixture：TOTOLINK X6000R（种子无 NVD 记录/无 CPE 时按应用搜索）
+python3 - "$T/nvdfix" <<'PY'
+import json, os, sys
+d = sys.argv[1]
+AV_N = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"
+def mk(cid, vendor, product, version, desc, published):
+    return {"cve": {
+        "id": cid, "published": published, "vulnStatus": "Analyzed",
+        "descriptions": [{"lang": "en", "value": desc}],
+        "metrics": {"cvssMetricV31": [{"type": "Primary", "cvssData": {
+            "baseScore": 9.8, "baseSeverity": "CRITICAL", "vectorString": AV_N}}]},
+        "configurations": [{"nodes": [{"operator": "OR", "cpeMatch": [{
+            "vulnerable": True,
+            "criteria": f"cpe:2.3:o:{vendor}:{product}:{version}:*:*:*:*:*:*:*"}]}]}],
+    }}
+items = [
+    mk("CVE-2026-960001", "totolink", "x6000r_firmware", "1.0.0",
+       "TOTOLINK X6000R command injection", "2026-02-01T10:00:00.000"),
+    mk("CVE-2026-960002", "totolink", "x5000r_firmware", "1.0.0",
+       "TOTOLINK X5000R command injection", "2026-02-02T10:00:00.000"),
+    mk("CVE-2026-960003", "dlink", "dir-816l_firmware", "2.06b01",
+       "D-Link DIR-816L issue", "2026-02-03T10:00:00.000"),
+]
+json.dump({"vulnerabilities": items},
+          open(os.path.join(d, "totolink_search.json"), "w"), indent=2)
+json.dump({"vulnerabilities": []},
+          open(os.path.join(d, "detail_missing.json"), "w"), indent=2)
+html = ["<html><body>"]
+for it in items:
+    cid = it["cve"]["id"]
+    html.append(f'<a href="/vuln/detail/{cid}">{cid}</a>')
+html.append("</body></html>")
+open(os.path.join(d, "totolink_search.html"), "w").write("\n".join(html))
+PY
+
 cat > "$T/cfg_expand_off.json" <<'JSON'
 {"expand":{"enabled":false}}
 JSON
@@ -1158,12 +1193,137 @@ run NFX "$S/nvd-search.sh" --seed "$CVE" --project "$T/nvdproj" \
 assert_rc "--out 不能写出 work/ → 2" 2
 assert_file "--out 被拒绝后 MANIFEST 仍在" "$T/nvdproj/MANIFEST.json"
 
+NOCPE_OUT=$(env VUL_NVD_FIXTURE_HTML="$T/nvdfix/search.html" \
+  VUL_NVD_FIXTURE_API_DETAIL="$T/nvdfix/seed_nocpe.json" \
+  VUL_NVD_FIXTURE_API_SEARCH="$T/nvdfix/search.json" \
+  "$S/nvd-search.sh" --seed "$CVE" --project "$T/nvdproj" --json 2>/dev/null)
+NOCPE_RC=$?
+if [ "$NOCPE_RC" -eq 0 ]; then PASS=$((PASS+1)); echo "  [ok]   种子无 CPE 回退应用关键词检索"
+else FAIL=$((FAIL+1)); echo "  [FAIL] 种子无 CPE 回退应用关键词检索 (rc=$NOCPE_RC)"; fi
+check_py "无 CPE 回退：manifest 关键词 + keyword-match + degraded=1" '
+import json, sys
+d = json.load(sys.stdin)
+assert d["status"] == "OK", d
+assert d["keyword"] == "D-Link DIR-816L", d
+assert d["keyword_source"] == "manifest", d
+assert d["degraded"] == "seed-cpe-unavailable", d
+assert "keyword=D-Link+DIR-816L" in d["query_url"], d["query_url"]
+assert d["selected"] == ["CVE-2026-910099","CVE-2026-910002","CVE-2026-910011",
+                         "CVE-2026-910001","CVE-2026-910010"], d["selected"]
+by = {c["id"]: c for c in d["candidates"]}
+assert by["CVE-2026-910007"]["reason"] == "other-product", by["CVE-2026-910007"]
+assert by["CVE-2026-910002"]["reason"] == "keyword-match,av:N,version=match", by["CVE-2026-910002"]
+assert d["sentinel"].endswith("degraded=1"), d["sentinel"]
+assert any("回退按应用关键词" in w for w in d["warnings"]), d["warnings"]
+' "$NOCPE_OUT"
+
+# 无 CPE 且无任何应用关键词来源 → 保持 SKIPPED no-seed-cpe（不静默乱搜）
+gen "$T/nvdnokw" "$CVE"
+python3 - "$T/nvdnokw/MANIFEST.json" <<'PY'
+import json, sys
+p = sys.argv[1]
+m = json.load(open(p, encoding="utf-8"))
+m["software"] = "<产品>"
+json.dump(m, open(p, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+PY
 run env VUL_NVD_FIXTURE_HTML="$T/nvdfix/search.html" \
   VUL_NVD_FIXTURE_API_DETAIL="$T/nvdfix/seed_nocpe.json" \
   VUL_NVD_FIXTURE_API_SEARCH="$T/nvdfix/search.json" \
-  "$S/nvd-search.sh" --seed "$CVE" --project "$T/nvdproj"
-assert_rc "种子无 CPE → 0 SKIPPED" 0
-assert_out "SKIPPED no-seed-cpe 哨兵" "NVD_SEARCH: SKIPPED no-seed-cpe"
+  "$S/nvd-search.sh" --seed "$CVE" --project "$T/nvdnokw"
+assert_rc "无 CPE 且无应用关键词 → 0 SKIPPED" 0
+assert_out "SKIPPED no-seed-cpe 哨兵（无关键词可回退）" "NVD_SEARCH: SKIPPED no-seed-cpe"
+
+# 用户场景：CVE 来自 VulDB submission，NVD 无记录 → 先查 CVE，再按应用关键词 TOTOLINK X6000R 搜
+gen "$T/nvdtoto" "CVE-2026-155294"
+python3 - "$T/nvdtoto/MANIFEST.json" <<'PY'
+import json, sys
+p = sys.argv[1]
+m = json.load(open(p, encoding="utf-8"))
+m["software"] = "TOTOLINK X6000R"
+m["version"] = "1.0.0"
+json.dump(m, open(p, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+PY
+TOTO_OUT=$(env VUL_NVD_FIXTURE_HTML="$T/nvdfix/totolink_search.html" \
+  VUL_NVD_FIXTURE_API_DETAIL="$T/nvdfix/detail_missing.json" \
+  VUL_NVD_FIXTURE_API_SEARCH="$T/nvdfix/totolink_search.json" \
+  "$S/nvd-search.sh" --seed "CVE-2026-155294" --project "$T/nvdtoto" --json 2>/dev/null)
+TOTO_RC=$?
+if [ "$TOTO_RC" -eq 0 ]; then PASS=$((PASS+1)); echo "  [ok]   NVD 无种子记录时按应用关键词检索"
+else FAIL=$((FAIL+1)); echo "  [FAIL] NVD 无种子记录时按应用关键词检索 (rc=$TOTO_RC)"; fi
+check_py "TOTOLINK X6000R 回退：关键词编码/同产品过滤/排除无关产品" '
+import json, sys
+d = json.load(sys.stdin)
+assert d["status"] == "OK", d
+assert d["keyword"] == "TOTOLINK X6000R", d
+assert d["keyword_source"] == "manifest", d
+assert d["degraded"] == "seed-cpe-unavailable", d
+assert "keyword=TOTOLINK+X6000R" in d["query_url"], d["query_url"]
+assert d["selected"] == ["CVE-2026-960001"], d["selected"]
+by = {c["id"]: c for c in d["candidates"]}
+assert by["CVE-2026-960001"]["reason"] == "keyword-match,av:N,version=match", by["CVE-2026-960001"]
+assert by["CVE-2026-960002"]["reason"] == "other-product", by["CVE-2026-960002"]
+assert by["CVE-2026-960003"]["reason"] == "other-product", by["CVE-2026-960003"]
+assert any("NVD 无该种子记录" in w for w in d["warnings"]), d["warnings"]
+assert d["sentinel"].startswith("NVD_SEARCH: OK found=3 selected=1 channel=web keyword=TOTOLINK X6000R"), d["sentinel"]
+assert d["sentinel"].endswith("degraded=1"), d["sentinel"]
+' "$TOTO_OUT"
+
+# 显式 --keyword 在种子无 CPE 时必须生效（旧逻辑会在检索前直接 SKIPPED）
+gen "$T/nvdtotoarg" "CVE-2026-155294"
+python3 - "$T/nvdtotoarg/MANIFEST.json" <<'PY'
+import json, sys
+p = sys.argv[1]
+m = json.load(open(p, encoding="utf-8"))
+m["software"] = "D-Link DIR-816L"
+m["version"] = "1.0.0"
+json.dump(m, open(p, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+PY
+TOTO_ARG_OUT=$(env VUL_NVD_FIXTURE_HTML="$T/nvdfix/totolink_search.html" \
+  VUL_NVD_FIXTURE_API_DETAIL="$T/nvdfix/detail_missing.json" \
+  VUL_NVD_FIXTURE_API_SEARCH="$T/nvdfix/totolink_search.json" \
+  "$S/nvd-search.sh" --seed "CVE-2026-155294" --project "$T/nvdtotoarg" \
+  --keyword "TOTOLINK X6000R" --json 2>/dev/null)
+check_py "无 CPE 时 --keyword 优先于 MANIFEST.software" '
+import json, sys
+d = json.load(sys.stdin)
+assert d["status"] == "OK", d
+assert d["keyword"] == "TOTOLINK X6000R" and d["keyword_source"] == "arg", d
+assert d["selected"] == ["CVE-2026-960001"], d["selected"]
+assert d["degraded"] == "seed-cpe-unavailable", d
+' "$TOTO_ARG_OUT"
+
+# expand.keyword 配置在无 CPE 时同样生效（优先于 MANIFEST.software）
+cat > "$T/cfg_expand_keyword.json" <<'JSON'
+{"expand":{"keyword":"TOTOLINK X6000R"}}
+JSON
+TOTO_CFG_OUT=$(env VUL_CONFIG="$T/cfg_expand_keyword.json" \
+  VUL_NVD_FIXTURE_HTML="$T/nvdfix/totolink_search.html" \
+  VUL_NVD_FIXTURE_API_DETAIL="$T/nvdfix/detail_missing.json" \
+  VUL_NVD_FIXTURE_API_SEARCH="$T/nvdfix/totolink_search.json" \
+  "$S/nvd-search.sh" --seed "CVE-2026-155294" --project "$T/nvdtotoarg" --json 2>/dev/null)
+check_py "无 CPE 时 expand.keyword 优先于 MANIFEST.software" '
+import json, sys
+d = json.load(sys.stdin)
+assert d["status"] == "OK", d
+assert d["keyword"] == "TOTOLINK X6000R" and d["keyword_source"] == "config", d
+assert d["selected"] == ["CVE-2026-960001"], d["selected"]
+assert d["degraded"] == "seed-cpe-unavailable", d
+' "$TOTO_CFG_OUT"
+
+# 种子详情 API 获取失败（网络/解析）时仍继续关键词回退，并保留 warning
+TOTO_ERR_OUT=$(env VUL_NVD_FIXTURE_HTML="$T/nvdfix/totolink_search.html" \
+  VUL_NVD_FIXTURE_API_DETAIL="-" \
+  VUL_NVD_FIXTURE_API_SEARCH="$T/nvdfix/totolink_search.json" \
+  "$S/nvd-search.sh" --seed "CVE-2026-155294" --project "$T/nvdtoto" --json 2>/dev/null)
+check_py "种子详情获取失败时继续应用关键词回退并保留 warning" '
+import json, sys
+d = json.load(sys.stdin)
+assert d["status"] == "OK", d
+assert d["keyword"] == "TOTOLINK X6000R" and d["keyword_source"] == "manifest", d
+assert d["degraded"] == "seed-cpe-unavailable", d
+assert d["selected"] == ["CVE-2026-960001"], d["selected"]
+assert any("种子详情获取失败" in w for w in d["warnings"]), d["warnings"]
+' "$TOTO_ERR_OUT"
 
 gen "$T/nvdrec" "$CVE"
 python3 - "$T/nvdrec/MANIFEST.json" <<'PY'

@@ -91,6 +91,10 @@ mkdir -p work docs
   - `NVD_SEARCH: SKIPPED disabled` / `NVD_SEARCH: SKIPPED no-seed-cpe` /
     `NVD_SEARCH: SKIPPED recursive-seed` / `NVD_SEARCH: EMPTY ...` / `NVD_SEARCH: FAIL ...` →
     **不扩张**（fail-open，不阻塞种子交付），把原因写进种子报告边界与汇报，继续下一步。
+    其中 `no-seed-cpe` 只在种子无 CPE 且没有任何应用关键词可回退时出现。
+  - 种子无 NVD 记录/无 CPE，但 `MANIFEST.software`、`expand.keyword` 或 `--keyword` 提供了应用关键词时，
+    仍会返回 `NVD_SEARCH: OK ... degraded=1`：按应用关键词回退检索，候选原因用 `keyword-match` /
+    `keyword-match-desc`（弱于 CPE 精确匹配）；照常按 `selected` 继续，并在报告/汇报写明降级。
   - `NVD_SEARCH: OK found=N selected=M channel=... keyword=...` → 读 `--out` JSON 的 `selected`
     列表（顺序即优先级，已按版本匹配优先、上限 `expand.max_candidates` 截断）。
 - 若 `expand.auto_reproduce=false`：只保留候选文档，把候选清单交给用户，等确认后再复现。

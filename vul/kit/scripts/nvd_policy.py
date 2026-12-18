@@ -2,11 +2,42 @@
 """Project scanning and candidate filtering policy for NVD expansion."""
 import json
 import os
+import re
 
 from vul_common import ID_RE
 from nvd_parse import cpe_version_status, norm_product, norm_vendor
 
 PLACEHOLDER_MARKS = ("<", "待核实", "占位")
+
+
+def _compact_token(value):
+    return re.sub(r"[^0-9a-z]+", "", str(value or "").casefold())
+
+
+def keyword_tokens(keyword):
+    """Split an application keyword into compact ASCII tokens for fallback matching."""
+    tokens = []
+    for raw in re.split(r"[\s,;|/]+", str(keyword or "").strip()):
+        tok = _compact_token(raw)
+        if len(tok) >= 2 and tok not in tokens:
+            tokens.append(tok)
+    return tokens
+
+
+def cpe_matches_keyword(match, tokens):
+    """True when every compact keyword token appears in CPE vendor+product."""
+    if not tokens:
+        return False
+    blob = _compact_token(f"{match.get('vendor', '')} {match.get('product', '')}")
+    return all(tok in blob for tok in tokens)
+
+
+def description_matches_keyword(description, tokens):
+    """True when every compact keyword token appears in the CVE description."""
+    if not tokens:
+        return False
+    blob = _compact_token(description)
+    return all(tok in blob for tok in tokens)
 
 
 def _looks_placeholder(v):
@@ -76,6 +107,7 @@ def evaluate_candidates(ordered_ids, api_records, ctx):
     seed = ctx["seed"]
     existing = ctx["existing_ids"]
     seed_products = ctx["seed_products"]
+    kw_tokens = ctx.get("keyword_tokens") or []
     manifest_version = ctx["manifest_version"]
     same_product_only = ctx["same_product_only"]
     av_only = ctx["av_network_only"]
@@ -130,24 +162,48 @@ def evaluate_candidates(ordered_ids, api_records, ctx):
 
         rec_cpes = rec.get("cpes") or []
         matched_cpes = []
+        product_tag = ""
         if same_product_only:
-            if not seed_products:
+            if seed_products:
+                if not rec_cpes:
+                    skip("no-cpe")
+                    continue
+                matched_cpes = [
+                    m
+                    for m in rec_cpes
+                    if (norm_vendor(m.get("vendor")), norm_product(m.get("product")))
+                    in seed_products
+                ]
+                if not matched_cpes:
+                    skip("other-product")
+                    continue
+                product_tag = "same-product"
+            elif kw_tokens:
+                # Seed has no CPE (e.g. VulDB-only / unanalyzed CVE). Fall back to
+                # the application keyword, but never silently claim an exact CPE
+                # match: CPEs must carry every keyword token, or description must
+                # when the candidate has no CPE.
+                if rec_cpes:
+                    matched_cpes = [
+                        m for m in rec_cpes
+                        if cpe_matches_keyword(m, kw_tokens)
+                    ]
+                    if not matched_cpes:
+                        skip("other-product")
+                        continue
+                    product_tag = "keyword-match"
+                else:
+                    if not description_matches_keyword(
+                            rec.get("description", ""), kw_tokens):
+                        skip("no-cpe")
+                        continue
+                    product_tag = "keyword-match-desc"
+            else:
                 skip("no-seed-cpe")
-                continue
-            if not rec_cpes:
-                skip("no-cpe")
-                continue
-            matched_cpes = [
-                m
-                for m in rec_cpes
-                if (norm_vendor(m.get("vendor")), norm_product(m.get("product")))
-                in seed_products
-            ]
-            if not matched_cpes:
-                skip("other-product")
                 continue
         else:
             matched_cpes = rec_cpes
+            product_tag = "product-unfiltered"
 
         if manifest_version and matched_cpes:
             statuses = [cpe_version_status(m, manifest_version) for m in matched_cpes]
@@ -165,10 +221,9 @@ def evaluate_candidates(ordered_ids, api_records, ctx):
             continue
 
         priority = 1 if vm == "match" else 2
-        prod_tag = "same-product" if same_product_only else "product-unfiltered"
         av_tag = "av:N" if av_only else "av:any"
         entry["priority"] = priority
-        entry["reason"] = f"{prod_tag},{av_tag},version={vm}"
+        entry["reason"] = f"{product_tag},{av_tag},version={vm}"
         entry["eligible_reason"] = entry["reason"]
         eligible.append((priority, idx, entry))
 

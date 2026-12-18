@@ -391,6 +391,62 @@ def test_nvd_split_and_filter():
           cands[0]["reason"] == "same-product,av:N,version=match",
           str(cands))
 
+    # Seed has no CPE (e.g. VulDB-only/unanalyzed): keyword fallback must still
+    # filter deterministically without claiming an exact CPE match.
+    toks = nvd_policy.keyword_tokens("TOTOLINK X6000R")
+    check("keyword tokens normalize punctuation/case",
+          toks == ["totolink", "x6000r"] and
+          nvd_policy.keyword_tokens("D-Link DIR-816L") == ["dlink", "dir816l"] and
+          nvd_policy.keyword_tokens("X") == [],
+          str(toks))
+    cpe_toto = nvd_parse.parse_cpe(
+        "cpe:2.3:o:totolink:x6000r_firmware:1.0.0:*:*:*:*:*:*:*")
+    check("keyword matches CPE vendor+product compactly",
+          nvd_policy.cpe_matches_keyword(cpe_toto, toks) and
+          not nvd_policy.cpe_matches_keyword(cpe, toks) and
+          nvd_policy.cpe_matches_keyword(
+              cpe, nvd_policy.keyword_tokens("D-Link DIR-816L")))
+    av_rec = {"score": 9.8, "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+              "av": "N"}
+    rec_toto = {"published": "2026-02-01", "vuln_status": "Analyzed",
+                "description": "TOTOLINK X6000R command injection",
+                "cvss": av_rec, "cpes": [dict(cpe_toto)]}
+    rec_other = {"published": "2026-02-02", "vuln_status": "Analyzed",
+                 "description": "TOTOLINK X5000R issue", "cvss": av_rec,
+                 "cpes": [dict(cpe_toto, product="x5000r_firmware")]}
+    rec_nocpe = {"published": "2026-02-03", "vuln_status": "Analyzed",
+                 "description": "TOTOLINK X6000R no CPE record", "cvss": av_rec,
+                 "cpes": []}
+    rec_nomatch = {"published": "2026-02-04", "vuln_status": "Analyzed",
+                   "description": "TOTOLINK X5000R no CPE record",
+                   "cvss": av_rec, "cpes": []}
+    kw_records = {
+        "CVE-2026-210001": rec_toto,
+        "CVE-2026-210002": rec_other,
+        "CVE-2026-210003": rec_nocpe,
+        "CVE-2026-210004": rec_nomatch,
+    }
+    kw_ctx = {"seed": "CVE-2026-155294", "existing_ids": set(),
+              "seed_products": set(), "keyword_tokens": toks,
+              "manifest_version": "1.0.0", "same_product_only": True,
+              "av_network_only": True, "max_candidates": 5, "degraded": ""}
+    cands, selected = nvd_policy.evaluate_candidates(
+        list(kw_records), kw_records, kw_ctx)
+    by = {c["id"]: c for c in cands}
+    check("keyword fallback accepts matching CPE and description",
+          selected == ["CVE-2026-210001", "CVE-2026-210003"] and
+          by["CVE-2026-210001"]["reason"] == "keyword-match,av:N,version=match" and
+          by["CVE-2026-210003"]["reason"] == "keyword-match-desc,av:N,version=unknown",
+          str(cands))
+    check("keyword fallback rejects other product / nonmatching no-CPE",
+          by["CVE-2026-210002"]["reason"] == "other-product" and
+          by["CVE-2026-210004"]["reason"] == "no-cpe", str(cands))
+    no_kw_ctx = dict(kw_ctx, keyword_tokens=[])
+    cands, selected = nvd_policy.evaluate_candidates(
+        ["CVE-2026-210001"], {"CVE-2026-210001": rec_toto}, no_kw_ctx)
+    check("no seed CPE and no keyword tokens stays no-seed-cpe",
+          not selected and cands[0]["reason"] == "no-seed-cpe", str(cands))
+
 
 def test_auto_title_and_candidate_readme():
     with tempfile.TemporaryDirectory() as root:

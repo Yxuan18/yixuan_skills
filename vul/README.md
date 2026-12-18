@@ -14,9 +14,11 @@
   详见 `kit/references/config.md`；也可在 `~/.config/vul/config.json` 或 `$VUL_CONFIG` 覆盖。
 - **扩展复现（默认开启，`expand.*`）**：本轮只给一个 CVE 种子并复现完成后，若目标环境可用，
   自动用 `nvd-search.sh` 到 NVD 按关键词检索（默认 URL 见 `config.json` 的 `expand.query_url`），
-  筛选「同产品 + 版本匹配优先 + 仅 AV:N」的候选（默认上限 `expand.max_candidates=5`），
-  逐条串行（或用 `vulctl.py batch` 在隔离工作区并行调度，冲突资源自动串行、证据与 MANIFEST 原子
-  合并，合并后自动补 title/候选结果/README STATUS 并统一跑门禁）走同样的复现/取证/门禁流程；
+  筛选「同产品 + 版本匹配优先 + 仅 AV:N」的候选（默认上限 `expand.max_candidates=5`）；种子在 NVD
+  无记录或无 CPE 时，会回退用 `MANIFEST.software` / `--keyword` 做应用关键词检索（标 `degraded`，
+  候选按关键词 token 匹配）。符合条件的候选逐条串行（或用 `vulctl.py batch` 在隔离工作区并行调度，
+  冲突资源自动串行、证据与 MANIFEST 原子合并，合并后自动补 title/候选结果/README STATUS 并统一跑门禁）
+  走同样的复现/取证/门禁流程；
   候选记录在 `docs/<种子 CVE>-nvd-candidates.md`。NVD 响应带版本化持久缓存（TTL/ETag/304，离线
   fixture 绕过，缓存不存 API key）。
   环境不可用或检索失败会跳过并如实写明（fail-open）；`expand.enabled=false` 可整体关闭。

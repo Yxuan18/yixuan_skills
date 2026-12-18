@@ -45,9 +45,9 @@ bash "$KIT/scripts/config.sh" paths     # 搜索了哪些文件、是否存在
 | `capture.default_max_secs` | `300` | `capture-pcap.sh` / `repro-verify.sh` 单次抓包时长上限 |
 | `expand.enabled` | `true` | 单 CVE 种子复现后是否自动做 NVD 关键词扩展检索与复现 |
 | `expand.query_url` | 见下 | NVD 检索 URL 模板；`{keyword}`（或 `<keyword>`）替换为 URL 编码关键词；只允许 https 访问 `nvd.nist.gov` / `services.nvd.nist.gov` |
-| `expand.keyword` | `""` | 固定关键词；空则按 种子 CPE product（`_firmware` 归一）→ `MANIFEST.software` 推导 |
+| `expand.keyword` | `""` | 固定关键词；空则按 种子 CPE product（`_firmware` 归一）→ `MANIFEST.software` 推导；种子无 CPE 时仍可用 `MANIFEST.software` 回退应用关键词检索（降级为关键词匹配） |
 | `expand.max_candidates` | `5` | 最多自动尝试的候选数（0-50；越界钳制） |
-| `expand.same_product_only` | `true` | 只选同产品（CPE vendor+product；`_firmware` 后缀归一）；种子确认无 CPE 时返回 `SKIPPED no-seed-cpe` |
+| `expand.same_product_only` | `true` | 只选同产品（CPE vendor+product；`_firmware` 后缀归一）；种子无可用 CPE 时若有关键词（`--keyword`/`expand.keyword`/`MANIFEST.software`）则回退关键词 token 匹配并标 `degraded=seed-cpe-unavailable`，无任何关键词才返回 `SKIPPED no-seed-cpe`；`false` 不做产品过滤 |
 | `expand.av_network_only` | `true` | 只选 CVSS AV:N；缺 CVSS/AV 的候选跳过并记 `no-cvss` |
 | `expand.auto_reproduce` | `true` | `false` 时只检索并写候选文档，等用户确认后再复现 |
 | `expand.timeout_secs` | `30` | 单次 HTTP 请求超时秒数（1-120；越界钳制） |

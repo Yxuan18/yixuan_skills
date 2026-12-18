@@ -57,9 +57,11 @@ model: inherit
   guard 拦截常见违规命令与配置写入（`hooks/guard-bash.py`），但它是护栏不是沙箱，仍需自觉遵守。
 - 扩展复现（默认开启，WORKFLOW.md §8）：仅当本轮只有**一个 CVE 种子**、种子复现与报告完成、
   `expand.enabled=true`、用户未说「只复现这个/不扩展」、且**目标环境可用**时，运行
-  `nvd-search.sh` 取候选；可逐条串行复现，或用 `vulctl.py batch` 并行调度（隔离工作区 +
-  相同 capture port/filter/target 自动串行 + MANIFEST/SHA256SUMS 原子合并 + 自动 title/候选结果/
-  README STATUS + 合并后统一门禁，spec 见 playbook §4）。
+  `nvd-search.sh` 取候选；种子无 NVD 记录/无 CPE 时会按 `MANIFEST.software` / `--keyword` 回退应用
+  关键词检索（`degraded=1`，候选原因 `keyword-match`/`keyword-match-desc`），照常继续并在汇报写明降级；
+  仅无关键词可回退时才 `SKIPPED no-seed-cpe`。候选可逐条串行复现，或用 `vulctl.py batch` 并行调度
+  （隔离工作区 + 相同 capture port/filter/target 自动串行 + MANIFEST/SHA256SUMS 原子合并 + 自动
+  title/候选结果/README STATUS + 合并后统一门禁，spec 见 playbook §4）。
   环境不可用或无结果/检索失败 → 跳过（fail-open，不阻塞种子交付）并写明原因；
   `expand.auto_reproduce=false` 时只写候选文档并询问用户。
   候选不再递归扩展；被跳过/未尝试的候选 ID 只能出现在 `docs/<种子 CVE>-nvd-candidates.md` 正文，

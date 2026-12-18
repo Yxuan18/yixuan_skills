@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """NVD keyword expansion search helper for the vul kit.
 
-职责：给定一个种子 CVE，按配置 ``expand.query_url`` 抓取 NVD 关键词搜索结果，
-解析 CVE 列表，用 NVD API 2.0 做结构化补强（种子 CPE / 候选记录），筛选
-「同产品 + 版本匹配优先 + 仅 AV:N」候选，排除种子与项目已有 ID，取前
-``expand.max_candidates`` 条。本脚本不做任何复现动作、不写交付物之外的文件。
+职责：给定一个种子 CVE，先用 NVD API 2.0 cveId 详情查种子 CPE/product，再按配置
+``expand.query_url`` 抓取应用关键词搜索结果；解析 CVE 列表，用 NVD API 2.0 做结构化
+补强（候选记录），筛选「同产品 + 版本匹配优先 + 仅 AV:N」候选，排除种子与项目已有 ID，
+取前 ``expand.max_candidates`` 条。种子无记录/无 CPE 时回退应用关键词检索（候选按关键词
+token 匹配并标 degraded）；本脚本不做任何复现动作、不写交付物之外的文件。
 
 人类模式末行哨兵：
   NVD_SEARCH: OK found=<n> selected=<m> channel=<web|api> keyword=<k>[ degraded=1]
@@ -94,7 +95,10 @@ from nvd_policy import (  # noqa: E402,F401
     PLACEHOLDER_MARKS,
     _add_ids_from_text,
     _looks_placeholder,
+    cpe_matches_keyword,
+    description_matches_keyword,
     evaluate_candidates,
+    keyword_tokens,
     scan_project,
 )
 from nvd_output import (  # noqa: E402,F401
@@ -233,19 +237,20 @@ def run_search(args, cfg):
 
     existing_ids, manifest_software, manifest_version, warnings, discovered_ids = scan_project(project)
     base["warnings"].extend(warnings)
+    warnings = base["warnings"]
     if seed in discovered_ids and not getattr(args, "allow_recursive", False):
         base["status"] = "SKIPPED"
         base["reason"] = "recursive-seed"
         return base, EXIT_OK
 
     timeout = int(exp.get("timeout_secs", 30))
-    keyword = (args.keyword or "").strip()
+    keyword = _one_line(args.keyword or "").strip()
     ksource = "arg" if keyword else ""
     if not keyword and exp.get("keyword"):
-        keyword = str(exp["keyword"]).strip()
+        keyword = _one_line(str(exp["keyword"])).strip()
         ksource = "config" if keyword else ""
 
-    # Seed detail via NVD API 2.0 (CPE + product for keyword and same-product filter).
+    # Step 1: seed detail via NVD API 2.0 (CPE + product for keyword and same-product filter).
     seed_record = None
     seed_err = None
     try:
@@ -266,26 +271,27 @@ def run_search(args, cfg):
     seed_products = set()
     seed_product_list = []
     if seed_record is None and seed_err is None:
-        warnings.append("NVD 无该种子记录（无法做同产品判定）")
+        warnings.append("NVD 无该种子记录")
     if seed_record:
         for m in seed_record.get("cpes", []):
             pair = (norm_vendor(m.get("vendor")), norm_product(m.get("product")))
             if pair[1] and pair not in seed_products:
                 seed_products.add(pair)
                 seed_product_list.append(pair)
-
-    if same_product_only and not seed_products and seed_err is None:
-        base["status"] = "SKIPPED"
-        base["reason"] = "no-seed-cpe"
-        return base, EXIT_OK
+    if seed_record is not None and not seed_products:
+        warnings.append("NVD 该种子记录无可用 CPE")
 
     if not keyword and seed_product_list:
         keyword = seed_product_list[0][1]
         ksource = "cpe"
     if not keyword and manifest_software:
-        keyword = manifest_software
+        keyword = _one_line(manifest_software).strip()
         ksource = "manifest"
     if not keyword:
+        if same_product_only and not seed_products and seed_err is None:
+            base["status"] = "SKIPPED"
+            base["reason"] = "no-seed-cpe"
+            return base, EXIT_OK
         msg = "无法确定关键词"
         if seed_err:
             msg += f"（种子 CPE 获取失败: {seed_err}）"
@@ -295,6 +301,19 @@ def run_search(args, cfg):
             msg += "（种子无 CPE product 且 MANIFEST.software 为空；请设置 expand.keyword 或 --keyword）"
         base["error"] = msg
         return base, EXIT_FAIL
+
+    # Step 2: search by application keyword. When the seed has no usable CPE,
+    # keep going via the keyword (explicit/config/MANIFEST.software) instead of
+    # silently skipping; same_product_only degrades to keyword-token matching
+    # and is surfaced via warnings + degraded=seed-cpe-unavailable.
+    if same_product_only and not seed_products:
+        warnings.append(
+            "种子无可用 CPE；回退按应用关键词检索"
+            f"（过滤降级为关键词匹配，来源: {ksource}）"
+        )
+    kw_tokens = keyword_tokens(keyword)
+    if same_product_only and not seed_products and not kw_tokens:
+        warnings.append("应用关键词无法归一为匹配 token；候选将按 no-seed-cpe 跳过")
 
     base["keyword"] = keyword
     base["keyword_source"] = ksource
@@ -391,6 +410,7 @@ def run_search(args, cfg):
         "seed": seed,
         "existing_ids": existing_ids,
         "seed_products": seed_products,
+        "keyword_tokens": kw_tokens,
         "manifest_version": manifest_version,
         "same_product_only": same_product_only,
         "av_network_only": bool(exp.get("av_network_only", True)),
