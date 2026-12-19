@@ -35,6 +35,7 @@ venv/
 tests/
 !mitre-cve-request/tests/
 !vul/kit/tests/
+!daily-cve-report/tests/
 .pytest_cache/
 requirements-test.txt
 
