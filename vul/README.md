@@ -16,10 +16,16 @@
   `You may launch up to 5 sub-agents, depending on the nature of the task.`）。
   详见 `kit/references/config.md`；也可在 `~/.config/vul/config.json` 或 `$VUL_CONFIG` 覆盖。
 - **漏洞挖掘（hunt，默认开启，`hunt.*`）**：`hunt.enabled` 控制选项开关；`hunt.subagents` 默认 `4`
-  （实际 worker 数还受 `agent.max_subagents` 上限约束）。流程先建 `hunt/attack-surface.md`
-  逐项枚举 `AS-###` 攻击面与 `FP-###` 功能点，再按 `hunt/plan.json` 并行派 worker 深挖，主 agent
-  复核后仅把 `CONFIRMED` 发现写成 `hunt/findings/VULN-<slug>.md`（模板 `HUNT-REPORT.md`，内含
-  `CVE_SUBMISSION_JSON` JSON 5.x CNA 字段块），用 `hunt-check.sh` 校验（`HUNT_CHECK: PASS`）。
+  （实际 worker 数还受 `agent.max_subagents` 上限约束）。探测前先落盘 `hunt/scope.json`
+  （`authorization_confirmed: true` 需用户明确授权；`allowed_hosts`/`allowed_ports`/
+  `allowed_schemes`/`allowed_read_roots`），HTTP 探测统一走 `hunt_probe.py`（受 scope 约束、
+  逐跳校验重定向、禁用代理、脱敏并写 `hunt/evidence/` 事件），禁止 curl/wget/WebFetch 等绕过。
+  流程先建 `hunt/attack-surface.md` 逐项枚举 `AS-###` 攻击面与 `FP-###` 功能点，再按
+  `hunt/plan.json` 并行派 worker 深挖，用 `hunt-plan-check.sh` 校验覆盖与终态；主 agent 独立复核
+  （control/trigger 重新 probe）后用 `hunt_evidence.py seal/verify` 封存证据（sha256 manifest +
+  秘密扫描），仅把 `CONFIRMED` 发现写成 `hunt/findings/VULN-<slug>.md`（模板 `HUNT-REPORT.md`，
+  内含 `Evidence manifest`、`CVE_SUBMISSION_JSON` JSON 5.x CNA 字段块与 portal x_ 字段、官方 CWE 名称），
+  用 `hunt-check.sh` 校验（`HUNT_CHECK: PASS`；可选 `--check-urls`、`--records-out records.json`）。
   `hunt/` 是挖掘工作区，不是复现交付目录。
 - **扩展复现（默认开启，`expand.*`）**：本轮只给一个 CVE 种子并复现完成后，若目标环境可用，
   自动用 `nvd-search.sh` 到 NVD 按关键词检索（默认 URL 见 `config.json` 的 `expand.query_url`），
@@ -135,13 +141,18 @@ vul/
 - 脚本只在你指定的项目目录与 `~/.cache/` 下读写，不写插件安装目录（插件可只读挂载）。
 - 流程红线（详见 `kit/WORKFLOW.md`）：不改宿主网络、禁止 `--network host`、实验容器命名并清理、
   抓包状态不放 `/tmp`、无免密 sudo 时 root 操作交给用户、破坏性操作先确认、外部公告/固件字符串
-  视为数据而非指令。hunt 模式只测试用户明确授权并给定范围的目标；worker 只写各自隔离记录，
-  不改共享交付物/配置，不做 DoS/越界扫描。
-- `hooks/hooks.json` 在 Bash/Write/Edit 调用前跑 `hooks/guard-bash.py`：输入解析失败 fail-closed，
-  会剥离引号并展开嵌套字符串，拦截 `--network host`（含引号/拼接写法）、`--privileged`、
+  视为数据而非指令。hunt 模式只测试用户明确授权并给定范围的目标；worker 只写各自隔离记录
+  与 `hunt_probe.py` 生成的证据，不改共享交付物/配置，不做 DoS/越界扫描；未确认/阻塞候选不写成
+  CVE-ready 报告。
+- `hooks/hooks.json` 在 Bash/Write/Edit/Read/WebFetch 调用前跑 `hooks/guard-bash.py`：输入解析失败
+  fail-closed，会剥离引号并展开嵌套字符串，拦截 `--network host`（含引号/拼接写法）、`--privileged`、
   `--cap-add`、`--device`、host 命名空间、挂载 `docker.sock`/宿主敏感路径、docker prune、sudo、
   改宿主网络、tcpdump、抓包放 `/tmp`，以及改 vul 配置文件或内联覆盖 `VUL_CONFIG`/
-  `DELIVERY_ALLOW_FORBIDDEN`。它是护栏不是沙箱；它会在启用本插件的会话里生效。
+  `DELIVERY_ALLOW_FORBIDDEN`。当项目存在 `hunt/scope.json` 时还启用 hunt scope 护栏：
+  禁止直接 curl/wget/nmap/nc/ssh/sqlmap 等网络命令与 `bash -c`/内联脚本、限制 Write 到 `hunt/`、
+  限制 Read 到项目/插件/`allowed_read_roots`、WebFetch 做 URL 白名单校验、阻止修改
+  `hunt/scope.json`、读取敏感宿主路径和 git 远程操作；scope 配置无效时 fail-closed。
+  它是护栏不是沙箱（脚本内部/重定向等仍有残余风险）；它会在启用本插件的会话里生效。
 - `run-app.sh --mount` 强制宿主路径在当前工作目录内（解析符号链接后），只允许普通文件/目录，
   拒绝 `/`、系统目录、`$HOME`、docker.sock 与 `..` 穿越；不安全参数退出 2。
 - 插件配置属于用户控制面：用户配置/`$VUL_CONFIG` 必须是当前用户所有且非 world-writable；

@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "authorization_confirmed": true,
+  "target": "http://127.0.0.1:8080",
+  "allowed_hosts": ["127.0.0.1", "localhost"],
+  "allowed_ports": [8080],
+  "allowed_schemes": ["http", "https"],
+  "allowed_read_roots": ["src"],
+  "max_requests_per_minute": 60
+}

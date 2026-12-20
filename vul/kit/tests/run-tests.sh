@@ -191,7 +191,7 @@ CVE="CVE-2026-900001"
 LOW="cve-2026-900001"
 
 echo "== 1. 脚本 --help / bash -n / 用法约定 =="
-for s in preflight delivery-check repro-verify capture-pcap verify-image export-image run-app analyze-image clean-delivery status config nvd-search hunt-check; do
+for s in preflight delivery-check repro-verify capture-pcap verify-image export-image run-app analyze-image clean-delivery status config nvd-search hunt-check hunt-plan-check; do
   run "$S/$s.sh" --help
   assert_rc "$s.sh --help 退出 0" 0
 done
@@ -206,6 +206,8 @@ for py in "$S"/vul_common.py "$S"/vul_config.py "$S"/vulctl.py \
           "$S"/nvd_cache.py "$S"/nvd_http.py "$S"/nvd_parse.py \
           "$S"/nvd_policy.py "$S"/nvd_output.py "$S"/nvd_search.py \
           "$S"/hunt_report_check.py \
+          "$S"/hunt_scope.py "$S"/hunt_evidence.py "$S"/hunt_probe.py \
+          "$S"/hunt_plan_check.py "$S"/hunt_prior_art.py \
           "$SELF_DIR"/test_core.py "$S"/../templates/poc-template.py "$PLUGIN_ROOT/hooks/guard-bash.py"; do
   if python3 -c 'import sys; compile(open(sys.argv[1]).read(), sys.argv[1], "exec")' "$py" 2>/dev/null; then
     PASS=$((PASS+1)); echo "  [ok]   python 语法 $(basename "$py")"
@@ -1976,11 +1978,17 @@ assert_rc "batch 抓包合并后门禁 PASS" 0
 echo "== 13. hunt 报告 CVE 提交规范校验 =="
 cat > "$T/gen_hunt_report.py" <<'PY'
 from pathlib import Path
+import json
+import subprocess
 import sys
 
-template = Path(sys.argv[1]).read_text(encoding="utf-8")
-out = Path(sys.argv[2])
-mode = sys.argv[3] if len(sys.argv) > 3 else "valid"
+template_path = Path(sys.argv[1]).resolve()
+template = template_path.read_text(encoding="utf-8")
+root = Path(sys.argv[2])
+name = sys.argv[3]
+mode = sys.argv[4] if len(sys.argv) > 4 else "valid"
+out = root / "hunt" / "findings" / name
+out.parent.mkdir(parents=True, exist_ok=True)
 repl = {
     "__TBD_SHORT_TITLE__": "command injection",
     "__TBD_PRODUCT__": "ExampleProduct",
@@ -2007,7 +2015,7 @@ repl = {
     "__TBD_IMPACT__": "An unauthenticated attacker can execute arbitrary commands as root.",
     "__TBD_REMEDIATION__": "Validate input and avoid shell invocation.",
     "__TBD_DISCLOSURE__": "Testing was limited to the authorized lab container; no external hosts were scanned.",
-    "__TBD_ATTACK_SURFACE_TRACE__": "AS-001, FP-001; verified with curl commands captured in worker notes.",
+    "__TBD_ATTACK_SURFACE_TRACE__": "AS-001, FP-001; verified with probes recorded in hunt/evidence.",
 }
 text = template
 for k, v in repl.items():
@@ -2019,30 +2027,435 @@ elif mode == "bad_placeholder":
     text = text.replace("ExampleProduct 1.0 unauthenticated", "__TBD_TITLE__ unauthenticated")
 elif mode == "forbidden":
     text = text.replace("Example Vendor", "topsec")
+elif mode == "secret":
+    text = text.replace("The ping endpoint", "Authorization: Bearer abcdef1234567890. The ping endpoint")
+elif mode == "bad_cwe_name":
+    text = text.replace(
+        "Improper Neutralization of Special Elements used in an OS Command ('OS Command Injection')",
+        "OS Command Injection",
+    )
+elif mode == "bad_portal":
+    text = text.replace('"x_Acknowledge": "YES"', '"x_Acknowledge": "MAYBE"')
 out.write_text(text, encoding="utf-8")
+
+evidence_dir = root / "hunt" / "evidence" / out.stem
+evidence_dir.mkdir(parents=True, exist_ok=True)
+event = {
+    "schema": 1,
+    "run_id": "HP-test-" + out.stem.lower(),
+    "case": "control",
+    "tag": out.stem,
+    "request": {"method": "GET", "url": "https://example.com/"},
+    "response": {"status": 400},
+}
+event_path = evidence_dir / "event-20260101T000000Z-HP-test.json"
+event_path.write_text(json.dumps(event, indent=2), encoding="utf-8")
+
+if mode != "no_manifest":
+    seal_script = template_path.parent.parent / "scripts" / "hunt_evidence.py"
+    subprocess.run(
+        [sys.executable, str(seal_script), "seal", "--report-id", out.stem, str(evidence_dir)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+if mode == "tamper_evidence":
+    event_path.write_text(
+        event_path.read_text(encoding="utf-8") + "\n", encoding="utf-8"
+    )
 PY
-python3 "$T/gen_hunt_report.py" "$KIT_DIR/templates/HUNT-REPORT.md" "$T/VULN-hunt-fixture.md" valid
-run "$S/hunt-check.sh" "$T/VULN-hunt-fixture.md"
+HPROJ="$T/hunt_proj"
+python3 "$T/gen_hunt_report.py" "$KIT_DIR/templates/HUNT-REPORT.md" "$HPROJ" VULN-hunt-fixture.md valid
+run "$S/hunt-check.sh" --root "$HPROJ" "$HPROJ/hunt/findings/VULN-hunt-fixture.md"
 assert_rc "hunt-check 合法 CVE 报告 → 0" 0
 assert_out "hunt-check 合法报告哨兵" "HUNT_CHECK: PASS 1/1"
-python3 "$T/gen_hunt_report.py" "$KIT_DIR/templates/HUNT-REPORT.md" "$T/VULN-hunt-bad-score.md" bad_score
-run "$S/hunt-check.sh" "$T/VULN-hunt-bad-score.md"
+run "$S/hunt-check.sh" --root "$HPROJ" --records-out "$T/hunt_records.json" "$HPROJ/hunt/findings/VULN-hunt-fixture.md"
+assert_rc "hunt-check 导出 records.json → 0" 0
+if python3 - "$T/hunt_records.json" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1]))
+cna = r["VULN-hunt-fixture.md"]
+assert cna["x_Read_Landing"]["x_Acknowledge"] == "YES", cna
+assert cna["x_Other_CNA"]["x_CNA_Contact"] == "IN-CNA-LR-SCOPE", cna
+assert cna["x_Request_Type"]["x_Publication_Request"] == "YES", cna
+PY
+then PASS=$((PASS+1)); echo "  [ok]   records.json 含 portal x_ 字段"
+else FAIL=$((FAIL+1)); echo "  [FAIL] records.json 缺 portal x_ 字段"; fi
+
+python3 "$T/gen_hunt_report.py" "$KIT_DIR/templates/HUNT-REPORT.md" "$HPROJ" VULN-hunt-bad-score.md bad_score
+run "$S/hunt-check.sh" --root "$HPROJ" "$HPROJ/hunt/findings/VULN-hunt-bad-score.md"
 assert_rc "hunt-check CVSS 分数不一致 → 1" 1
 assert_out "hunt-check 指出 CVSS 分数错误" "cvssV3_1.baseScore"
-python3 "$T/gen_hunt_report.py" "$KIT_DIR/templates/HUNT-REPORT.md" "$T/VULN-hunt-placeholder.md" bad_placeholder
-run "$S/hunt-check.sh" "$T/VULN-hunt-placeholder.md"
+python3 "$T/gen_hunt_report.py" "$KIT_DIR/templates/HUNT-REPORT.md" "$HPROJ" VULN-hunt-placeholder.md bad_placeholder
+run "$S/hunt-check.sh" --root "$HPROJ" "$HPROJ/hunt/findings/VULN-hunt-placeholder.md"
 assert_rc "hunt-check 未替换占位符 → 1" 1
 assert_out "hunt-check 指出占位符" "placeholder"
-python3 "$T/gen_hunt_report.py" "$KIT_DIR/templates/HUNT-REPORT.md" "$T/VULN-hunt-forbidden.md" forbidden
-run "$S/hunt-check.sh" "$T/VULN-hunt-forbidden.md"
+python3 "$T/gen_hunt_report.py" "$KIT_DIR/templates/HUNT-REPORT.md" "$HPROJ" VULN-hunt-forbidden.md forbidden
+run "$S/hunt-check.sh" --root "$HPROJ" "$HPROJ/hunt/findings/VULN-hunt-forbidden.md"
 assert_rc "hunt-check forbidden_literals → 1" 1
 assert_out "hunt-check 指出 forbidden literal" "forbidden literal"
+python3 "$T/gen_hunt_report.py" "$KIT_DIR/templates/HUNT-REPORT.md" "$HPROJ" VULN-hunt-secret.md secret
+run "$S/hunt-check.sh" --root "$HPROJ" "$HPROJ/hunt/findings/VULN-hunt-secret.md"
+assert_rc "hunt-check 报告含未脱敏凭据 → 1" 1
+assert_out "hunt-check 指出未脱敏秘密" "unredacted secret"
+python3 "$T/gen_hunt_report.py" "$KIT_DIR/templates/HUNT-REPORT.md" "$HPROJ" VULN-hunt-cwe.md bad_cwe_name
+run "$S/hunt-check.sh" --root "$HPROJ" "$HPROJ/hunt/findings/VULN-hunt-cwe.md"
+assert_rc "hunt-check CWE 名称非官方 → 1" 1
+assert_out "hunt-check 指出官方 CWE 名称" "official"
+python3 "$T/gen_hunt_report.py" "$KIT_DIR/templates/HUNT-REPORT.md" "$HPROJ" VULN-hunt-portal.md bad_portal
+run "$S/hunt-check.sh" --root "$HPROJ" "$HPROJ/hunt/findings/VULN-hunt-portal.md"
+assert_rc "hunt-check portal x_ 字段非法 → 1" 1
+assert_out "hunt-check 指出 x_Acknowledge" "x_Acknowledge"
+python3 "$T/gen_hunt_report.py" "$KIT_DIR/templates/HUNT-REPORT.md" "$HPROJ" VULN-hunt-tamper.md tamper_evidence
+run "$S/hunt-check.sh" --root "$HPROJ" "$HPROJ/hunt/findings/VULN-hunt-tamper.md"
+assert_rc "hunt-check 证据被篡改 → 1" 1
+assert_out "hunt-check 指出 sha256 mismatch" "sha256 mismatch"
+python3 "$T/gen_hunt_report.py" "$KIT_DIR/templates/HUNT-REPORT.md" "$HPROJ" VULN-hunt-nomanifest.md no_manifest
+run "$S/hunt-check.sh" --root "$HPROJ" "$HPROJ/hunt/findings/VULN-hunt-nomanifest.md"
+assert_rc "hunt-check 缺证据 manifest → 1" 1
+assert_out "hunt-check 指出缺 manifest" "evidence manifest not found"
 run "$S/hunt-check.sh" "$KIT_DIR/templates/HUNT-REPORT.md"
 assert_rc "hunt-check 模板本身（占位符）→ 1" 1
 assert_out "hunt-check 模板失败哨兵" "HUNT_CHECK: FAIL"
 run "$S/hunt-check.sh" "$T/hunt-missing.md"
 assert_rc "hunt-check 不存在文件 → 1" 1
 assert_out "hunt-check 不存在文件哨兵" "HUNT_CHECK: FAIL"
+
+echo "== 14. hunt scope / probe / evidence =="
+cat > "$T/test_hunt_tools.py" <<'PY'
+import http.server
+import json
+import socketserver
+import subprocess
+import sys
+import threading
+from pathlib import Path
+
+base = Path(sys.argv[1])
+scripts = Path(sys.argv[2])
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/ok":
+            body = b'{"token":"abc12345secret","status":"ok"}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Set-Cookie", "sid=supersecretcookie")
+            self.end_headers()
+            self.wfile.write(body)
+        elif self.path == "/redirect-out":
+            self.send_response(302)
+            self.send_header("Location", "http://example.com/")
+            self.end_headers()
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+    def log_message(self, *args):
+        pass
+
+srv = socketserver.TCPServer(("127.0.0.1", 0), Handler)
+port = srv.server_address[1]
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+root = base / "hunt_probe_proj"
+hunt = root / "hunt"
+hunt.mkdir(parents=True, exist_ok=True)
+scope = {
+    "version": 1,
+    "authorization_confirmed": True,
+    "target": f"http://127.0.0.1:{port}",
+    "allowed_hosts": ["127.0.0.1"],
+    "allowed_ports": [port],
+    "allowed_schemes": ["http"],
+    "allowed_read_roots": [],
+}
+scope_path = hunt / "scope.json"
+scope_path.write_text(json.dumps(scope), encoding="utf-8")
+
+def run(args):
+    return subprocess.run(args, capture_output=True, text=True)
+
+r = run([sys.executable, str(scripts / "hunt_scope.py"), "validate", "--scope", str(scope_path)])
+assert r.returncode == 0 and "HUNT_SCOPE: OK" in r.stdout, r
+r = run([sys.executable, str(scripts / "hunt_scope.py"), "check", "--scope", str(scope_path),
+         f"http://127.0.0.1:{port}/ok"])
+assert r.returncode == 0 and "HUNT_SCOPE: ALLOW" in r.stdout, r
+r = run([sys.executable, str(scripts / "hunt_scope.py"), "check", "--scope", str(scope_path),
+         f"http://localhost:{port}/ok"])
+assert r.returncode == 1 and "DENY" in r.stdout, r
+r = run([sys.executable, str(scripts / "hunt_scope.py"), "check", "--scope", str(scope_path),
+         f"http://127.0.0.1:{port + 1}/ok"])
+assert r.returncode == 1 and "DENY" in r.stdout, r
+
+bad_scope = base / "bad_scope.json"
+bad_scope.write_text(json.dumps({**scope, "authorization_confirmed": False}), encoding="utf-8")
+r = run([sys.executable, str(scripts / "hunt_scope.py"), "validate", "--scope", str(bad_scope)])
+assert r.returncode == 3 and "authorization_confirmed" in r.stdout, r
+
+outdir = root / "hunt" / "evidence"
+probe_base = [sys.executable, str(scripts / "hunt_probe.py"), "--scope", str(scope_path),
+              "--out-dir", str(outdir), "--tag", "VULN-probe", "--case", "trigger"]
+r = run(probe_base + ["--url", f"http://127.0.0.1:{port}/ok",
+                      "--header", "Authorization: Bearer supersecret12345",
+                      "--header", "X-Test: hello"])
+assert r.returncode == 0 and "HUNT_PROBE: OK status=200" in r.stdout, r
+event_files = list((outdir / "VULN-probe").glob("event-*.json"))
+assert len(event_files) == 1, event_files
+ev_text = event_files[0].read_text(encoding="utf-8")
+assert "supersecret12345" not in ev_text, ev_text
+assert "abc12345secret" not in ev_text, ev_text
+assert "supersecretcookie" not in ev_text, ev_text
+assert "[REDACTED]" in ev_text, ev_text
+ev = json.loads(ev_text)
+assert ev["request"]["headers"]["X-Hunt-Run-Id"].startswith("HP-"), ev
+assert ev["response"]["status"] == 200, ev
+
+r = run(probe_base + ["--url", f"http://localhost:{port}/ok"])
+assert r.returncode == 3 and "DENIED" in r.stdout, r
+r = run(probe_base + ["--url", f"http://127.0.0.1:{port + 1}/ok"])
+assert r.returncode == 3 and "DENIED" in r.stdout, r
+r = run(probe_base + ["--url", f"http://127.0.0.1:{port}/redirect-out"])
+assert r.returncode == 3 and "DENIED redirect" in r.stdout, r
+r = run([sys.executable, str(scripts / "hunt_probe.py"), "--scope", str(scope_path),
+         "--out-dir", str(base / "evidence_out"), "--tag", "VULN-outside", "--case", "trigger",
+         "--url", f"http://127.0.0.1:{port}/ok"])
+assert r.returncode == 3 and "evidence directory must be under" in r.stdout, r
+
+def evidence_cmd(*args):
+    return run([sys.executable, str(scripts / "hunt_evidence.py"), *args])
+
+evdir = outdir / "VULN-probe"
+r = evidence_cmd("seal", "--report-id", "VULN-probe", str(evdir))
+assert r.returncode == 0 and "HUNT_EVIDENCE: SEALED" in r.stdout, r
+r = evidence_cmd("verify", str(evdir / "manifest.json"))
+assert r.returncode == 0 and "HUNT_EVIDENCE: PASS" in r.stdout, r
+
+event_files[0].write_text(ev_text + "\n", encoding="utf-8")
+r = evidence_cmd("verify", str(evdir / "manifest.json"))
+assert r.returncode == 1 and "sha256 mismatch" in r.stdout, r
+
+bad_dir = base / "bad_evidence" / "VULN-x"
+bad_dir.mkdir(parents=True, exist_ok=True)
+(bad_dir / "event-20260101T000000Z-HP-x.json").write_text(json.dumps({
+    "schema": 1, "run_id": "HP-x", "case": "trigger",
+    "request": {"headers": {"Authorization": "Bearer secret12345"}},
+    "response": {"status": 200},
+}), encoding="utf-8")
+r = evidence_cmd("seal", "--report-id", "VULN-x", str(bad_dir))
+assert r.returncode == 1 and "unredacted secret" in r.stdout, r
+
+rate_root = base / "hunt_rate_proj"
+(rate_root / "hunt").mkdir(parents=True, exist_ok=True)
+rate_scope = dict(scope)
+rate_scope["max_requests_per_minute"] = 1
+rate_scope_path = rate_root / "hunt" / "scope.json"
+rate_scope_path.write_text(json.dumps(rate_scope), encoding="utf-8")
+rate_cmd = [
+    sys.executable, str(scripts / "hunt_probe.py"),
+    "--scope", str(rate_scope_path), "--out-dir", str(rate_root / "hunt" / "evidence"),
+    "--tag", "VULN-rate", "--case", "trigger", "--url", f"http://127.0.0.1:{port}/ok",
+]
+r = run(rate_cmd)
+assert r.returncode == 0 and "HUNT_PROBE: OK" in r.stdout, r
+r = run(rate_cmd)
+assert r.returncode == 3 and "rate limit" in r.stdout, r
+
+srv.shutdown()
+print("HUNT_TOOLS_TEST_OK")
+PY
+run python3 "$T/test_hunt_tools.py" "$T" "$KIT_DIR/scripts"
+assert_rc "hunt_scope / hunt_probe / hunt_evidence 行为测试 → 0" 0
+assert_out "hunt scope/probe/evidence 测试输出" "HUNT_TOOLS_TEST_OK"
+
+echo "== 15. hunt plan / coverage 校验 =="
+HPLAN="$T/hunt_plan_proj"
+HCFG_OK="$T/hunt_plan_cfg_ok.json"
+cat > "$HCFG_OK" <<'JSON'
+{"agent":{"max_subagents":4},"hunt":{"enabled":true,"subagents":4}}
+JSON
+plan_check() { run env VUL_CONFIG="$HCFG_OK" "$S/hunt-plan-check.sh" --root "$1"; }
+mkdir -p "$HPLAN/hunt/agents"
+cat > "$HPLAN/hunt/scope.json" <<'JSON'
+{"version":1,"authorization_confirmed":true,"target":"http://127.0.0.1:8080","allowed_hosts":["127.0.0.1"],"allowed_ports":[8080],"allowed_schemes":["http"],"allowed_read_roots":[]}
+JSON
+cat > "$HPLAN/hunt/attack-surface.md" <<'MD'
+# 攻击面与功能点清单 — http://127.0.0.1:8080
+
+| ID | 类型 | 攻击面 / 功能点 | 入口（方法/路径/协议） | 参数 / 数据流 | 认证要求 | 来源证据 | 疑似漏洞类 | 分配 Worker | 状态 | 结果 / 发现 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| AS-001 | attack-surface | ping endpoint | GET /ping | host | none | route source | CMDi | W1 | done | VULN-x |
+| FP-001 | feature-point | export flow | GET /export | file | user | route source | LFI | W2 | done | none |
+MD
+cat > "$HPLAN/hunt/plan.json" <<'JSON'
+{
+  "target": "http://127.0.0.1:8080",
+  "workers": [
+    {"name": "W1", "items": ["AS-001"], "report": "hunt/agents/worker-1.md"},
+    {"name": "W2", "items": ["FP-001"], "report": "hunt/agents/worker-2.md"}
+  ]
+}
+JSON
+echo "W1 notes" > "$HPLAN/hunt/agents/worker-1.md"
+echo "W2 notes" > "$HPLAN/hunt/agents/worker-2.md"
+plan_check "$HPLAN"
+assert_rc "hunt-plan-check 完整计划 → 0" 0
+assert_out "hunt-plan-check PASS 哨兵" "HUNT_PLAN: PASS items=2 workers=2"
+
+HP_PEND="$T/hunt_plan_pending"; cp -R "$HPLAN" "$HP_PEND"
+python3 - "$HP_PEND/hunt/attack-surface.md" <<'PY'
+import sys
+p = sys.argv[1]
+t = open(p, encoding="utf-8").read().replace("| W1 | done |", "| W1 | pending |")
+open(p, "w", encoding="utf-8").write(t)
+PY
+plan_check "$HP_PEND"
+assert_rc "hunt-plan-check pending 条目 → 1" 1
+assert_out "hunt-plan-check 指出非终态" "non-terminal status"
+
+HP_DUP="$T/hunt_plan_dup"; cp -R "$HPLAN" "$HP_DUP"
+python3 - "$HP_DUP/hunt/plan.json" <<'PY'
+import json, sys
+p = sys.argv[1]
+d = json.load(open(p, encoding="utf-8"))
+d["workers"][1]["items"].append("AS-001")
+json.dump(d, open(p, "w", encoding="utf-8"), indent=2)
+PY
+plan_check "$HP_DUP"
+assert_rc "hunt-plan-check 重复分配 → 1" 1
+assert_out "hunt-plan-check 指出重复分配" "assigned to both"
+
+HP_MISS="$T/hunt_plan_missing_worker"; cp -R "$HPLAN" "$HP_MISS"
+rm "$HP_MISS/hunt/agents/worker-2.md"
+plan_check "$HP_MISS"
+assert_rc "hunt-plan-check 缺 worker 记录 → 1" 1
+assert_out "hunt-plan-check 指出 worker 记录缺失" "missing or empty"
+
+HP_AUTH="$T/hunt_plan_noauth"; cp -R "$HPLAN" "$HP_AUTH"
+python3 - "$HP_AUTH/hunt/scope.json" <<'PY'
+import sys
+p = sys.argv[1]
+t = open(p, encoding="utf-8").read().replace('"authorization_confirmed":true', '"authorization_confirmed":false')
+open(p, "w", encoding="utf-8").write(t)
+PY
+plan_check "$HP_AUTH"
+assert_rc "hunt-plan-check 未授权 scope → 1" 1
+assert_out "hunt-plan-check 指出授权未确认" "authorization_confirmed"
+
+HCFG="$T/hunt_plan_cfg.json"
+cat > "$HCFG" <<'JSON'
+{"agent":{"max_subagents":1},"hunt":{"enabled":true,"subagents":4}}
+JSON
+run env VUL_CONFIG="$HCFG" "$S/hunt-plan-check.sh" --root "$HPLAN"
+assert_rc "hunt-plan-check 超过有效 worker 上限 → 1" 1
+assert_out "hunt-plan-check 指出超过 worker 上限" "exceeding effective limit 1"
+
+echo "== 16. hunt scope guard（hook 拦截） =="
+HG="$T/hunt_guard_proj"; mkdir -p "$HG/hunt/agents" "$HG/src"
+cat > "$HG/hunt/scope.json" <<'JSON'
+{"version":1,"authorization_confirmed":true,"target":"http://127.0.0.1:8080","allowed_hosts":["127.0.0.1"],"allowed_ports":[8080],"allowed_schemes":["http"],"allowed_read_roots":["src"]}
+JSON
+echo "print('app')" > "$HG/src/app.py"
+echo "outside" > "$T/hunt_outside.txt"
+guard_scope() {
+  OUT=$(python3 -c 'import json,sys; print(json.dumps({"cwd":sys.argv[1],"tool_name":sys.argv[2],"tool_input":json.loads(sys.argv[3])}))' "$1" "$2" "$3" | python3 "$PLUGIN_ROOT/hooks/guard-bash.py" 2>&1)
+  RC=$?
+}
+guard_scope "$HG" Write "{\"file_path\":\"$HG/hunt/agents/worker-1.md\"}"
+assert_rc "scope 模式写 hunt/ 工作区 → 放行(0)" 0
+guard_scope "$HG" Write "{\"file_path\":\"$HG/src/app.py\"}"
+assert_rc "scope 模式写项目源码（工作区外）→ 拦截(2)" 2
+guard_scope "$HG" Write "{\"file_path\":\"$HG/hunt/scope.json\"}"
+assert_rc "scope 模式改已存在 scope.json → 拦截(2)" 2
+guard_scope "$HG" Bash '{"command":"curl http://127.0.0.1:8080/"}'
+assert_rc "scope 模式直接 curl → 拦截(2)" 2
+guard_scope "$HG" Bash '{"command":"bash -c '\''curl http://127.0.0.1:8080/'\''"}'
+assert_rc "scope 模式 bash -c 嵌套 curl → 拦截(2)" 2
+guard_scope "$HG" Bash '{"command":"timeout 5 curl http://127.0.0.1:8080/"}'
+assert_rc "scope 模式 timeout 包裹 curl → 拦截(2)" 2
+guard_scope "$HG" Bash '{"command":"env FOO=1 curl http://127.0.0.1:8080/"}'
+assert_rc "scope 模式 env 包裹 curl → 拦截(2)" 2
+guard_scope "$HG" Bash '{"command":"find . -exec curl http://127.0.0.1:8080/ \\;"}'
+assert_rc "scope 模式 find -exec curl → 拦截(2)" 2
+guard_scope "$HG" Bash '{"command":"python3 -c \"import urllib.request; urllib.request.urlopen('"'"'http://127.0.0.1:8080/'"'"')\""}'
+assert_rc "scope 模式 python -c 内联网络脚本 → 拦截(2)" 2
+guard_scope "$HG" Bash '{"command":"grep curl README.md"}'
+assert_rc "scope 模式 grep 搜索 curl 文本 → 放行(0)" 0
+guard_scope "$HG" Bash "{\"command\":\"python3 \\\"$KIT_DIR/scripts/hunt_probe.py\\\" --scope hunt/scope.json --tag x --case trigger --url http://127.0.0.1:8080/\"}"
+assert_rc "scope 模式 hunt_probe.py → 放行(0)" 0
+PROBE_DATA_CMD="python3 \"$KIT_DIR/scripts/hunt_probe.py\" --scope hunt/scope.json --tag x --case trigger --url http://127.0.0.1:8080/ --data '{\"x\":\">\"}'"
+guard_scope "$HG" Bash "$(python3 -c 'import json,sys; print(json.dumps({"command":sys.argv[1]}))' "$PROBE_DATA_CMD")"
+assert_rc "scope 模式 probe data 含 > 仍放行 → 0" 0
+guard_scope "$HG" Bash '{"command":"python3 hunt/evil.py"}'
+assert_rc "scope 模式执行工作区 python 脚本 → 拦截(2)" 2
+guard_scope "$HG" Bash '{"command":"bash hunt/evil.sh"}'
+assert_rc "scope 模式执行工作区 shell 脚本 → 拦截(2)" 2
+guard_scope "$HG" Bash '{"command":"node hunt/evil.js"}'
+assert_rc "scope 模式执行 node 脚本 → 拦截(2)" 2
+guard_scope "$HG" Bash '{"command":"docker run --rm alpine wget -qO- http://example.com"}'
+assert_rc "scope 模式 docker run 绕过探测 → 拦截(2)" 2
+guard_scope "$HG" Bash '{"command":"docker ps"}'
+assert_rc "scope 模式只读 docker ps → 放行(0)" 0
+guard_scope "$HG" Bash '{"command":"timeout -k 1 5 curl http://127.0.0.1:8080/"}'
+assert_rc "scope 模式 timeout -k 包裹 curl → 拦截(2)" 2
+guard_scope "$HG" Bash '{"command":"eval '\''curl http://127.0.0.1:8080/'\''"}'
+assert_rc "scope 模式 eval 执行 curl → 拦截(2)" 2
+guard_scope "$HG" Bash "{\"command\":\"bash \\\"$KIT_DIR/scripts/hunt-check.sh\\\" --help\"}"
+assert_rc "scope 模式运行插件固定 shell 脚本 → 放行(0)" 0
+guard_scope "$HG" Bash '{"command":"cat ~/.ssh/id_rsa"}'
+assert_rc "scope 模式读敏感宿主路径 → 拦截(2)" 2
+guard_scope "$HG" Bash '{"command":"echo hi > hunt/scope.json"}'
+assert_rc "scope 模式 Bash 改 scope.json → 拦截(2)" 2
+guard_scope "$HG" Bash '{"command":"rm hunt/sco*"}'
+assert_rc "scope 模式通配符删除 scope → 拦截(2)" 2
+guard_scope "$HG" Bash '{"command":"cat hunt/scope.json"}'
+assert_rc "scope 模式只读 scope.json → 放行(0)" 0
+guard_scope "$HG" Bash '{"command":"git push origin main"}'
+assert_rc "scope 模式 git push → 拦截(2)" 2
+guard_scope "$HG" Read "{\"file_path\":\"$HG/src/app.py\"}"
+assert_rc "scope 模式 Read 项目内文件 → 放行(0)" 0
+guard_scope "$HG" Read "{\"file_path\":\"$T/hunt_outside.txt\"}"
+assert_rc "scope 模式 Read 项目外文件 → 拦截(2)" 2
+guard_scope "$HG" Read "{\"file_path\":\"$PLUGIN_ROOT/README.md\"}"
+assert_rc "scope 模式 Read 插件 kit 文件 → 放行(0)" 0
+guard_scope "$HG" WebFetch '{"url":"http://127.0.0.1:8080/"}'
+assert_rc "scope 模式 WebFetch 范围内的 URL → 放行(0)" 0
+guard_scope "$HG" WebFetch '{"url":"http://127.0.0.1:9999/"}'
+assert_rc "scope 模式 WebFetch 未授权端口 → 拦截(2)" 2
+guard_scope "$HG" WebFetch '{"url":"http://example.com/"}'
+assert_rc "scope 模式 WebFetch 未授权主机 → 拦截(2)" 2
+HG_BAD="$T/hunt_guard_badscope"; mkdir -p "$HG_BAD/hunt"
+echo '{"authorization_confirmed":false,"allowed_hosts":["127.0.0.1"],"allowed_ports":[8080]}' > "$HG_BAD/hunt/scope.json"
+guard_scope "$HG_BAD" Bash '{"command":"echo hi"}'
+assert_rc "scope 无效时 Bash fail-closed → 拦截(2)" 2
+guard_scope "$HG_BAD" Write "{\"file_path\":\"$HG_BAD/hunt/agents/x.md\"}"
+assert_rc "scope 无效时 Write fail-closed → 拦截(2)" 2
+
+echo "== 17. hunt prior-art / duplicate 检查 =="
+cat > "$T/prior_art_fixture.json" <<'JSON'
+{
+  "totalResults": 1,
+  "vulnerabilities": [
+    {
+      "cve": {
+        "id": "CVE-2025-12345",
+        "descriptions": [{"lang": "en", "value": "ExampleProduct 1.0 OS command injection"}],
+        "metrics": {"cvssMetricV31": [{"cvssData": {"baseScore": 9.8, "baseSeverity": "CRITICAL"}}]},
+        "weaknesses": [{"description": [{"lang": "en", "value": "CWE-78"}]}]
+      }
+    }
+  ]
+}
+JSON
+run env VUL_NVD_OFFLINE=1 VUL_NVD_FIXTURE_API_SEARCH="$T/prior_art_fixture.json" \
+  python3 "$S/hunt_prior_art.py" --records "$T/hunt_records.json" --limit 5
+assert_rc "hunt_prior_art records 查询 → 0" 0
+assert_out "hunt_prior_art 输出候选 CVE" "CVE-2025-12345"
+assert_out "hunt_prior_art 哨兵" "HUNT_PRIOR_ART: OK matches=1"
+run env VUL_NVD_OFFLINE=1 VUL_NVD_FIXTURE_API_SEARCH="$T/prior_art_fixture.json" \
+  python3 "$S/hunt_prior_art.py" --report "$HPROJ/hunt/findings/VULN-hunt-fixture.md" --fail-on-match
+assert_rc "hunt_prior_art --fail-on-match 有匹配 → 1" 1
+assert_out "hunt_prior_art report 查询哨兵" "HUNT_PRIOR_ART: OK matches=1"
 
 echo
 TOTAL=$((PASS + FAIL))

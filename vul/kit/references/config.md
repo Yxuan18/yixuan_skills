@@ -66,6 +66,10 @@ https://nvd.nist.gov/vuln/search?sortOrder=5&sortDirection=2&keyword={keyword}&r
 漏洞挖掘配置支持布尔简写：`{"hunt": false}` 等价于 `hunt.enabled=false`；`hunt` 类型非法时
 配置报错，`hunt.enabled` 无法解析时 fail-closed 关闭。hunt 产物与校验见 `WORKFLOW.md` §10 与
 `playbooks/vuln-hunt.md`；默认 4 个 worker 仍受 `agent.max_subagents` 硬上限约束。
+授权范围/探测/证据不是配置键：每次 hunt 在项目内落盘 `hunt/scope.json`（模板
+`kit/templates/HUNT-SCOPE.json`，`authorization_confirmed` 需用户确认），探测走
+`kit/scripts/hunt_probe.py`，证据由 `hunt_evidence.py` 封存校验，报告与计划由
+`hunt-check.sh` / `hunt-plan-check.sh` 校验。
 
 扩展行为与筛选规则见 `WORKFLOW.md` §8。`NVD_API_KEY` 是环境变量（不是配置键），只用于提高 NVD API
 限速配额（无 key 5 次/30s，有 key 50 次/30s），不要写进仓库、日志或缓存。

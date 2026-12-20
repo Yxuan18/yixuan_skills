@@ -14,8 +14,9 @@ score <-> severity), reference URL shape/tags, credits/timeline/source enums,
 supported report ID in filename, and configured forbidden literals.
 
 CLI:
-  hunt_report_check.py [--json] <report.md|dir> [<report.md|dir> ...]
-Exit codes: 0 PASS, 1 validation failure, 2 usage error.
+  hunt_report_check.py [--json] [--root DIR] [--check-urls]
+                       [--records-out FILE] <report.md|dir> [<report.md|dir> ...]
+Exit codes: 0 PASS, 1 validation failure, 2 usage error, 3 config error.
 Sentinel (human mode): HUNT_CHECK: PASS n=n  or  HUNT_CHECK: FAIL pass=p total=t
 """
 import argparse
@@ -23,14 +24,30 @@ import json
 import math
 import re
 import sys
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
+import hunt_evidence  # noqa: E402
 import vul_common  # noqa: E402
 import vul_config  # noqa: E402
+
+CWE_DATA_PATH = HERE.parent / "data" / "cwe-mappable.json"
+_CWE_NAMES = None
+
+ALLOWED_X_ACK = {"YES", "NO"}
+ALLOWED_X_OTHER_CNA = {
+    "YES-NO-RESPONSE",
+    "YES-DID-NOT-GET-CVE-ID",
+    "YES-COMMUNICATION-FAILED",
+    "NO",
+    "IN-CNA-LR-SCOPE",
+}
+ALLOWED_X_PUBLICATION = {"YES", "NO"}
 
 DATA_BEGIN = "<!-- CVE_SUBMISSION_JSON:BEGIN -->"
 DATA_END = "<!-- CVE_SUBMISSION_JSON:END -->"
@@ -243,11 +260,35 @@ def _check_affected(cna, errors):
                  sorted(ALLOWED_AFFECTED_STATUS))
 
 
+def _load_cwe_names():
+    global _CWE_NAMES
+    if _CWE_NAMES is not None:
+        return _CWE_NAMES
+    names = {}
+    try:
+        data = json.loads(CWE_DATA_PATH.read_text(encoding="utf-8"))
+        for line in data.get("examples", []):
+            if not isinstance(line, str):
+                continue
+            m = re.match(r"^(CWE-\d+)\s+(.+)$", line.strip())
+            if m:
+                names[m.group(1)] = m.group(2).strip()
+    except (OSError, json.JSONDecodeError):
+        names = {}
+    _CWE_NAMES = names
+    return names
+
+
+def _norm_cwe_name(name):
+    return re.sub(r"[\s'\"`’]+", " ", name).strip().casefold()
+
+
 def _check_problem_types(cna, errors):
     pts = cna.get("problemTypes")
     if not isinstance(pts, list) or not pts:
         _err(errors, "problemTypes: non-empty array required")
         return
+    cwe_names = _load_cwe_names()
     found = False
     for i, pt in enumerate(pts):
         if not isinstance(pt, dict):
@@ -270,6 +311,11 @@ def _check_problem_types(cna, errors):
             if not isinstance(text, str) or not re.match(
                     r"^%s\s+\S" % re.escape(cwe), text):
                 _err(errors, p + ".description: must start with '%s <CWE name>'" % cwe)
+            elif cwe in cwe_names:
+                rest = text[len(cwe):].strip()
+                if _norm_cwe_name(rest) != _norm_cwe_name(cwe_names[cwe]):
+                    _err(errors, p + ".description: CWE name should match official "
+                         "%r" % cwe_names[cwe])
             if d.get("type") != "CWE":
                 _err(errors, p + ".type: must be 'CWE'")
             found = True
@@ -386,7 +432,48 @@ def _check_timeline(cna, errors):
             _err(errors, p + ".value: non-empty string required")
 
 
-def _check_cna(cna, filename_id, errors):
+def _check_portal_fields(cna, errors):
+    rl = cna.get("x_Read_Landing")
+    if not isinstance(rl, dict) or rl.get("x_Acknowledge") not in ALLOWED_X_ACK:
+        _err(errors, "x_Read_Landing.x_Acknowledge: must be one of %s" %
+             sorted(ALLOWED_X_ACK))
+    oc = cna.get("x_Other_CNA")
+    if not isinstance(oc, dict) or oc.get("x_CNA_Contact") not in ALLOWED_X_OTHER_CNA:
+        _err(errors, "x_Other_CNA.x_CNA_Contact: must be one of %s" %
+             sorted(ALLOWED_X_OTHER_CNA))
+    rt = cna.get("x_Request_Type")
+    if not isinstance(rt, dict) or rt.get("x_Publication_Request") not in ALLOWED_X_PUBLICATION:
+        _err(errors, "x_Request_Type.x_Publication_Request: must be one of %s" %
+             sorted(ALLOWED_X_PUBLICATION))
+
+
+def _check_url_reachability(cna, errors):
+    refs = cna.get("references")
+    if not isinstance(refs, list):
+        return
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    for i, ref in enumerate(refs):
+        if not isinstance(ref, dict):
+            continue
+        url = ref.get("url")
+        if not isinstance(url, str) or not url.lower().startswith(("http://", "https://")):
+            continue
+        req = urllib.request.Request(url, method="GET", headers={
+            "User-Agent": "vul-hunt-url-check/1",
+        })
+        try:
+            with opener.open(req, timeout=8) as resp:
+                status = resp.status
+        except urllib.error.HTTPError as exc:
+            status = exc.code
+        except Exception as exc:  # noqa: BLE001
+            _err(errors, "references[%d].url unreachable: %s" % (i, exc))
+            continue
+        if not 200 <= status < 400:
+            _err(errors, "references[%d].url returned HTTP %s" % (i, status))
+
+
+def _check_cna(cna, filename_id, errors, check_urls=False):
     title = cna.get("title")
     if not _nonempty_str(title):
         _err(errors, "title: non-empty string required")
@@ -422,6 +509,10 @@ def _check_cna(cna, filename_id, errors):
     if not isinstance(source, dict) or source.get("discovery") not in ALLOWED_DISCOVERY:
         _err(errors, "source.discovery: must be one of %s" % sorted(ALLOWED_DISCOVERY))
 
+    _check_portal_fields(cna, errors)
+    if check_urls:
+        _check_url_reachability(cna, errors)
+
     if filename_id.upper().startswith("VULN-"):
         info = cna.get("x_additionalInformation")
         if not isinstance(info, str) or (
@@ -448,7 +539,21 @@ def _check_sections(text, errors):
             _err(errors, "required section %r still contains template placeholder" % required)
 
 
-def validate_report(path, forbidden_literals=None):
+def _resolve_manifest(raw, root, report_path):
+    p = Path(raw)
+    if p.is_absolute():
+        return p if p.is_file() else None
+    candidates = [
+        Path(root).resolve() / p,
+        report_path.resolve().parent.parent.parent / p,
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
+def validate_report(path, forbidden_literals=None, root=".", check_urls=False):
     path = Path(path)
     errors = []
     try:
@@ -475,6 +580,31 @@ def validate_report(path, forbidden_literals=None):
             _err(errors, "Report ID %r does not match filename ID %r" %
                  (rid.group(1), filename_id))
 
+    secret_hits = hunt_evidence.find_secret_matches(text)
+    if secret_hits:
+        _err(errors, "contains unredacted secret pattern(s): %s" %
+             ", ".join(secret_hits))
+
+    m_ev = re.search(r"^\*\*Evidence manifest:\*\*\s*(\S+)\s*$", text, re.MULTILINE)
+    if not m_ev:
+        _err(errors, "must contain '**Evidence manifest:** <path>'")
+    else:
+        manifest_path = _resolve_manifest(m_ev.group(1), root, path)
+        if manifest_path is None:
+            _err(errors, "evidence manifest not found: %r" % m_ev.group(1))
+        else:
+            for ev_err in hunt_evidence.verify(manifest_path):
+                _err(errors, "evidence manifest: %s" % ev_err)
+            try:
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                manifest = None
+            if isinstance(manifest, dict) and filename_id:
+                mid = manifest.get("report_id")
+                if isinstance(mid, str) and mid.casefold() != filename_id.casefold():
+                    _err(errors, "evidence manifest report_id %r does not match "
+                         "filename ID %r" % (mid, filename_id))
+
     m_ph = PLACEHOLDER_RE.search(text)
     if m_ph:
         _err(errors, "document contains template placeholder %r" % m_ph.group(0))
@@ -492,7 +622,7 @@ def validate_report(path, forbidden_literals=None):
             _err(errors, "CVE_SUBMISSION_JSON block must be a JSON object")
         else:
             _check_placeholders(cna, "cna", errors)
-            _check_cna(cna, filename_id or "", errors)
+            _check_cna(cna, filename_id or "", errors, check_urls=check_urls)
 
     _check_sections(text, errors)
 
@@ -519,10 +649,23 @@ def _collect(paths):
     return files, missing
 
 
+def _extract_cna(path):
+    text = Path(path).read_text(encoding="utf-8")
+    data = _extract_json_block(text)
+    if isinstance(data, dict) and isinstance(data.get("containers"), dict):
+        return data["containers"].get("cna", data)
+    return data
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         description="Validate vul hunt CVE-submission Markdown reports")
     parser.add_argument("--json", action="store_true", help="emit JSON result")
+    parser.add_argument("--root", default=".", help="project root for relative evidence paths")
+    parser.add_argument("--check-urls", action="store_true",
+                        help="fetch reference URLs and require HTTP 2xx/3xx")
+    parser.add_argument("--records-out", default=None,
+                        help="write {report_filename: cna} JSON for CVE submission tooling")
     parser.add_argument("paths", nargs="+", help="report markdown files or directories")
     args = parser.parse_args(argv)
 
@@ -543,20 +686,41 @@ def main(argv=None):
         results["<none>"] = ["no Markdown report files found"]
         failed += 1
     for path in files:
-        errs = validate_report(path, forbidden)
+        errs = validate_report(path, forbidden, root=args.root,
+                               check_urls=args.check_urls)
         results[str(path)] = errs
         if errs:
             failed += 1
 
     total = len(results)
     passed = total - failed
+    records_written = None
+    if args.records_out and failed == 0 and total > 0 and files:
+        try:
+            records = {Path(path).name: _extract_cna(path) for path in files}
+            out = Path(args.records_out)
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(
+                json.dumps(records, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            records_written = str(out)
+        except Exception as exc:  # noqa: BLE001
+            results["<records>"] = [f"cannot write records: {exc}"]
+            failed += 1
+            total = len(results)
+            passed = total - failed
+
     if args.json:
-        print(json.dumps({
+        payload = {
             "ok": failed == 0 and total > 0,
             "passed": passed,
             "total": total,
             "results": results,
-        }, ensure_ascii=False, indent=2))
+        }
+        if records_written:
+            payload["records_out"] = records_written
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
         for path, errs in results.items():
             if errs:
@@ -565,6 +729,8 @@ def main(argv=None):
                     print("       - %s" % e)
             else:
                 print("[PASS] %s" % path)
+        if records_written:
+            print("HUNT_RECORDS: WROTE %d -> %s" % (len(files), records_written))
         if failed == 0 and total > 0:
             print("HUNT_CHECK: PASS %d/%d" % (passed, total))
         else:

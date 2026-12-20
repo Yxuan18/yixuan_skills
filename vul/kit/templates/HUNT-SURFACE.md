@@ -4,6 +4,7 @@
 
 - 目标（镜像 / URL / 源码路径 / 固件）：__TBD_TARGET__
 - 允许访问的主机与端口：__TBD_ALLOWED_SCOPE__
+- 机器可校验范围：`hunt/scope.json`（`authorization_confirmed: true` 后才允许探测）
 - 可用凭据 / 账号：__TBD_CREDENTIALS__
 - 明确不在范围内：__TBD_OUT_OF_SCOPE__
 - 用户已确认授权测试：__TBD_AUTHORIZATION_STATUS__
@@ -24,4 +25,7 @@
 - 每个条目都要有至少一次“尝试记录”或“不适用理由”，结果写发现 ID（如 `VULN-xxx`）或 `none`。
 - 发现详情写入 `hunt/findings/VULN-<slug>.md`；未确认候选只写进 `hunt/SUMMARY.md`，
   不得冒充 CVE-ready 报告。
-- Worker 只能写各自隔离文件 `hunt/agents/worker-<n>.md`，不得修改本清单、`plan.json`、`findings/` 或配置。
+- Worker 只能写各自隔离文件 `hunt/agents/worker-<n>.md` 与 `hunt/evidence/worker-<n>-<slug>/`
+  （由 `hunt_probe.py` 生成），不得修改本清单、`plan.json`、`scope.json`、`findings/` 或配置。
+- 运行中应用的 HTTP 探测统一使用 `hunt_probe.py`（受 `hunt/scope.json` 约束并留脱敏证据）；
+  禁止 curl/wget/WebFetch/内联脚本绕过 scope。

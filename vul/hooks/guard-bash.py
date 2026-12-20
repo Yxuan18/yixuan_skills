@@ -8,6 +8,9 @@ closed on malformed hook input; the agent must still follow WORKFLOW.md in spiri
 Covered tools:
   - Bash: shell red lines, Docker escape flags/mounts, control-plane overrides
   - Write/Edit/MultiEdit/NotebookEdit: refuses edits to vul config files
+  - hunt scope mode (when hunt/scope.json exists): network commands must go
+    through hunt_probe.py, writes/reads are confined, WebFetch is allowlisted,
+    and hunt/scope.json cannot be modified by the agent after creation
 
 Red lines enforced:
   - docker run/create: --network host (quoted/combined forms included), --privileged,
@@ -28,6 +31,16 @@ import os
 import re
 import shlex
 import sys
+
+HOOK_DIR = os.path.dirname(os.path.abspath(__file__))
+PLUGIN_ROOT = os.path.dirname(HOOK_DIR)
+KIT_SCRIPTS = os.path.join(PLUGIN_ROOT, "kit", "scripts")
+if KIT_SCRIPTS not in sys.path:
+    sys.path.insert(0, KIT_SCRIPTS)
+try:
+    import hunt_scope  # noqa: E402
+except Exception:  # pragma: no cover - fail closed if scope guard module is missing
+    hunt_scope = None
 
 WRITE_TOOLS = {"Write", "Edit", "MultiEdit", "NotebookEdit"}
 SEP_TOKENS = {";", "&&", "||", "|", "&", "(", ")", "\n"}
@@ -323,6 +336,247 @@ def _check_config_command(norm):
     return None
 
 
+SCOPE_NETWORK_BINS = {
+    "curl", "wget", "wget2", "nmap", "masscan", "nc", "ncat", "netcat",
+    "socat", "ssh", "scp", "sftp", "ftp", "telnet", "openssl", "ffuf",
+    "gobuster", "dirb", "wfuzz", "sqlmap", "nikto", "httpx", "whatweb",
+    "feroxbuster", "gospider", "hakrawler", "subfinder", "amass", "dnsx",
+    "naabu", "zap", "zaproxy", "mitmproxy", "smbclient", "redis-cli",
+    "mysql", "psql", "mongosh", "grpcurl", "websocat", "aria2c",
+}
+SCOPE_SHELLS = {"bash", "sh", "zsh", "dash", "ksh"}
+SCOPE_WRAPPERS = {"env", "command", "nohup", "time", "exec", "nice", "setsid", "stdbuf"}
+SCOPE_INLINE_RE = re.compile(
+    r"(?:^|[\s;|&(])(?:python[0-9.]*|node|ruby|perl|php)\s+"
+    r"(?:-c|-e|-r|--eval|-m)(?:\s|$)"
+    r"|(?:^|[\s;|&(])python[0-9.]*\s+-(?:\s|$)",
+    re.IGNORECASE,
+)
+SCOPE_SENSITIVE_RE = re.compile(
+    r"(?:^|[\s/'\"])(?:"
+    r"(?:~|\$HOME|\$\{HOME\})?/?(?:\.ssh|\.aws|\.gnupg)(?:/|\b)"
+    r"|(?:~|\$HOME|\$\{HOME\})/\.docker(?:/|\b)"
+    r"|(?:~|\$HOME|\$\{HOME\})/\.config/vul(?:/|\b)"
+    r"|/etc/(?:shadow|gshadow|sudoers)(?:/|\b)"
+    r"|/proc/(?:self|\d+)/environ\b"
+    r"|id_rsa\b"
+    r")"
+)
+SCOPE_GIT_REMOTE_RE = re.compile(
+    r"\bgit\s+(?:clone|fetch|pull|push|ls-remote|remote)\b"
+)
+SCOPE_DESTRUCTIVE_BINS = {"rm", "rmdir", "mv", "shred", "truncate"}
+SCOPE_BLOCKED_INTERPRETERS = {
+    "node", "nodejs", "ruby", "perl", "php", "lua", "awk", "gawk", "mawk",
+    "nawk", "tclsh", "busybox", "gcc", "cc", "clang", "make", "cmake",
+}
+SCOPE_DOCKER_READONLY = {
+    "ps", "inspect", "logs", "images", "port", "info", "version", "stats",
+    "top", "diff", "history",
+}
+SCOPE_PYTHON_RE = re.compile(r"^python(?:[0-9]+(?:\.[0-9]+)*)?$")
+
+
+def _scope_context(data):
+    """Return (active, ctx, error).  Walk up from the hook cwd to find
+    hunt/scope.json; if found, scope enforcement is active and fail-closed."""
+    cwd = data.get("cwd") or data.get("working_directory") or os.getcwd()
+    try:
+        cwd = os.path.realpath(os.path.abspath(os.path.expanduser(str(cwd))))
+    except Exception:
+        cwd = os.path.realpath(os.getcwd())
+    cur = cwd
+    found = None
+    while True:
+        cand = os.path.join(cur, "hunt", "scope.json")
+        if os.path.isfile(cand):
+            found = cand
+            break
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    if not found:
+        return False, None, None
+    if hunt_scope is None:
+        return True, None, "hunt scope guard module unavailable"
+    try:
+        scope = hunt_scope.load_scope(found)
+        project_root = str(hunt_scope.project_root_for(found))
+    except Exception as exc:  # noqa: BLE001
+        return True, None, f"hunt scope invalid: {exc}"
+    return True, {
+        "path": os.path.realpath(found),
+        "project_root": project_root,
+        "scope": scope,
+        "cwd": cwd,
+    }, None
+
+
+def _path_within(real_path, root):
+    try:
+        return os.path.commonpath([real_path, os.path.realpath(root)]) == os.path.realpath(root)
+    except ValueError:
+        return False
+
+
+def _resolve_tool_path(path, ctx):
+    p = os.path.expanduser(path)
+    if not os.path.isabs(p):
+        p = os.path.join(ctx["cwd"], p)
+    return os.path.realpath(os.path.abspath(p))
+
+
+def _check_scope_bash(cmd, tokens, norm, ctx):
+    if ctx["path"] and os.path.exists(ctx["path"]):
+        scope_target = r"(?:hunt/)?scope\.json\b"
+        writes_scope = (
+            re.search(
+                r"(?:>>?|\btee\b)\s*(?:-[A-Za-z]+\s+)*['\"]?[^\s'\"|;&]*" + scope_target,
+                norm,
+                re.IGNORECASE,
+            )
+            or re.search(
+                r"\b(?:cp|mv|ln|install|dd|truncate|touch|sed\s+-i|perl\s+-i|patch)\b"
+                r"[^\n;&|]*" + scope_target,
+                norm,
+                re.IGNORECASE,
+            )
+            or re.search(r"open\([^)]*scope\.json[^)]*['\"][wax]", norm)
+        )
+        if writes_scope:
+            return (
+                "hunt/scope.json 创建后禁止由 agent 修改（控制面）；"
+                "范围变更请用户用 ! 手动编辑"
+            )
+
+    if SCOPE_SENSITIVE_RE.search(norm) or SCOPE_SENSITIVE_RE.search(cmd):
+        return "hunt 模式禁止访问敏感宿主路径（凭据/密钥/系统账户文件）"
+    if SCOPE_INLINE_RE.search(norm):
+        return "hunt 模式禁止内联脚本执行（python -c / -m 等）；使用固定脚本并遵守 scope"
+    if SCOPE_GIT_REMOTE_RE.search(norm):
+        return "hunt 模式禁止 git 远程操作（clone/fetch/pull/push 等）"
+
+    i, n = 0, len(tokens)
+    at_cmd = True
+    while i < n:
+        tok = tokens[i]
+        if tok in SEP_TOKENS:
+            at_cmd = True
+            i += 1
+            continue
+        if at_cmd:
+            if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tok):
+                i += 1
+                continue
+            base = os.path.basename(tok)
+            if base == "timeout":
+                i += 1
+                while i < n and tokens[i].startswith("-"):
+                    opt = tokens[i]
+                    i += 1
+                    if opt in ("-s", "--signal", "-k", "--kill-after") and i < n:
+                        i += 1
+                if i < n:
+                    i += 1  # duration
+                continue
+            if base in SCOPE_WRAPPERS:
+                i += 1
+                while i < n and tokens[i].startswith("-"):
+                    i += 1
+                if base == "nice" and i < n and re.fullmatch(r"-?\d+", tokens[i]):
+                    i += 1
+                continue
+            if base in SCOPE_SHELLS:
+                j = i + 1
+                script_arg = None
+                while j < n and tokens[j] not in SEP_TOKENS:
+                    arg = tokens[j]
+                    if arg == "-c" or (
+                        arg.startswith("-") and not arg.startswith("--")
+                        and "c" in arg[1:]
+                    ):
+                        return "hunt 模式禁止 bash/sh -c（可能绕过 scope 检查）"
+                    if not arg.startswith("-") and script_arg is None:
+                        script_arg = arg
+                    j += 1
+                if not script_arg:
+                    return "hunt 模式禁止无脚本 shell 调用"
+                if not _path_within(_resolve_tool_path(script_arg, ctx), KIT_SCRIPTS):
+                    return (
+                        "hunt 模式只允许运行插件 kit/scripts 下的固定脚本"
+                        "（禁止执行工作区脚本）"
+                    )
+                at_cmd = False
+                i += 1
+                continue
+            if SCOPE_PYTHON_RE.match(base):
+                j = i + 1
+                script_arg = None
+                while j < n and tokens[j] not in SEP_TOKENS:
+                    arg = tokens[j]
+                    if arg in ("-c", "-m", "-") or arg.startswith("--eval"):
+                        return "hunt 模式禁止内联 python 执行（-c/-m/stdin）"
+                    if not arg.startswith("-") and script_arg is None:
+                        script_arg = arg
+                    j += 1
+                if not script_arg:
+                    return "hunt 模式禁止无脚本 python 调用"
+                if not _path_within(_resolve_tool_path(script_arg, ctx), KIT_SCRIPTS):
+                    return (
+                        "hunt 模式只允许运行插件 kit/scripts 下的固定 python 脚本"
+                        "（禁止执行工作区脚本）"
+                    )
+                at_cmd = False
+                i += 1
+                continue
+            if base in SCOPE_BLOCKED_INTERPRETERS:
+                return (
+                    f"hunt 模式禁止执行未受控解释器/编译器 {base}；"
+                    "请使用 Read/Grep 或插件固定脚本"
+                )
+            if base == "docker":
+                j = i + 1
+                while j < n and tokens[j] not in SEP_TOKENS and tokens[j].startswith("-"):
+                    opt = tokens[j]
+                    j += 1
+                    if opt in (
+                        "-H", "--host", "-c", "--context", "-l", "--log-level",
+                        "--config", "--tlscacert", "--tlscert", "--tlskey",
+                    ) and j < n:
+                        j += 1
+                sub = tokens[j] if j < n and tokens[j] not in SEP_TOKENS else ""
+                if sub not in SCOPE_DOCKER_READONLY:
+                    return (
+                        f"hunt 模式只允许只读 docker 子命令（ps/inspect/logs 等）；"
+                        f"禁止 docker {sub or '...'}"
+                    )
+                at_cmd = False
+                i += 1
+                continue
+            if base in ("eval", "source", "."):
+                return f"hunt 模式禁止 {base}（可能通过脚本绕过 scope 检查）"
+            if base in SCOPE_NETWORK_BINS:
+                return (
+                    f"hunt 模式禁止直接调用 {base}；"
+                    "HTTP 探测必须用 hunt_probe.py（受 scope 限制并留证据）"
+                )
+            if base in SCOPE_DESTRUCTIVE_BINS:
+                return (
+                    f"hunt 模式禁止 {base}（保护 scope/证据/工作区）；"
+                    "需清理或移动请用户用 ! 手动执行"
+                )
+            if base in ("xargs", "parallel"):
+                return "hunt 模式禁止 xargs/parallel（可能绕过 scope 探测约束）"
+            at_cmd = False
+            i += 1
+            continue
+        if tok in ("-exec", "-execdir"):
+            at_cmd = True
+        i += 1
+    return None
+
+
 def main():
     try:
         raw = sys.stdin.read()
@@ -343,6 +597,8 @@ def main():
     if not isinstance(tool_input, dict):
         return _err("tool_input 缺失或不是对象（fail-closed）")
 
+    scope_active, scope_ctx, scope_err = _scope_context(data)
+
     if tool in WRITE_TOOLS:
         path = ""
         for key in ("file_path", "path", "notebook_path"):
@@ -356,6 +612,54 @@ def main():
                 "禁止 agent 修改 vul 插件/用户配置（控制面）；请用户手动编辑配置或使用 ! 命令",
                 path,
             )
+        if scope_active:
+            if scope_err:
+                return _err(f"hunt scope 配置无效（fail-closed）: {scope_err}", path)
+            real = _resolve_tool_path(path, scope_ctx)
+            hunt_root = os.path.join(scope_ctx["project_root"], "hunt")
+            if not _path_within(real, hunt_root):
+                return _err("hunt 模式只允许写 hunt/ 工作区", path)
+            if real == scope_ctx["path"] and os.path.exists(scope_ctx["path"]):
+                return _err(
+                    "hunt/scope.json 创建后禁止由 agent 修改（控制面）；范围变更请用户用 ! 手动编辑",
+                    path,
+                )
+        return 0
+
+    if tool == "Read":
+        if scope_active:
+            if scope_err:
+                return _err(f"hunt scope 配置无效（fail-closed）: {scope_err}")
+            path = tool_input.get("file_path") or tool_input.get("path") or ""
+            if not isinstance(path, str) or not path.strip():
+                return _err("Read 缺少有效文件路径（fail-closed）")
+            real = _resolve_tool_path(path, scope_ctx)
+            allowed_roots = [scope_ctx["project_root"], PLUGIN_ROOT]
+            for rel in scope_ctx["scope"].get("allowed_read_roots", []):
+                rp = os.path.expanduser(rel)
+                if not os.path.isabs(rp):
+                    rp = os.path.join(scope_ctx["project_root"], rp)
+                allowed_roots.append(os.path.realpath(rp))
+            if not any(_path_within(real, root) for root in allowed_roots):
+                return _err(
+                    "hunt 模式禁止读取范围外路径（在 scope.json allowed_read_roots 声明源码目录）",
+                    path,
+                )
+        return 0
+
+    if tool == "WebFetch":
+        if scope_active:
+            if scope_err:
+                return _err(f"hunt scope 配置无效（fail-closed）: {scope_err}")
+            url = tool_input.get("url") or ""
+            if not isinstance(url, str) or not url.strip():
+                return _err("WebFetch 缺少有效 url（fail-closed）")
+            if hunt_scope is None:
+                return _err("hunt scope guard module unavailable（fail-closed）", url)
+            try:
+                hunt_scope.validate_url(url, scope_ctx["scope"])
+            except hunt_scope.ScopeError as exc:
+                return _err(f"hunt 模式 WebFetch 目标不在 scope 内: {exc}", url)
         return 0
 
     if tool != "Bash":
@@ -378,6 +682,13 @@ def main():
     docker_reason = _check_docker_tokens(tokens)
     if docker_reason:
         return _err(docker_reason, cmd)
+
+    if scope_active:
+        if scope_err:
+            return _err(f"hunt scope 配置无效（fail-closed）: {scope_err}", cmd)
+        scope_reason = _check_scope_bash(cmd, tokens, norm, scope_ctx)
+        if scope_reason:
+            return _err(scope_reason, cmd)
 
     return 0
 

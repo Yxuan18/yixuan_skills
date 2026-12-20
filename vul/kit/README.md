@@ -27,10 +27,17 @@ $KIT/                         # 本目录
 │   ├── nvd_policy.py         # 项目扫描 + 候选筛选（同产品/版本优先/仅 AV:N）
 │   ├── nvd_output.py         # JSON/人类输出 + 候选文档
 │   ├── nvd-search.sh         # 扩展检索入口（expand.*，默认开启；fail-open）
-│   ├── hunt_report_check.py  # hunt 报告 CVE 提交规范校验器（JSON 5.x/CWE/CVSS/章节/占位符）
-│   └── hunt-check.sh         # hunt 报告校验入口（HUNT_CHECK 哨兵）
+│   ├── hunt_scope.py         # hunt/scope.json 解析 + URL 主机/端口/协议白名单校验
+│   ├── hunt_probe.py         # 受 scope 约束的 HTTP 探测 + 脱敏证据事件（event-*.json）
+│   ├── hunt_evidence.py      # 证据 sha256 manifest 封存/校验 + 秘密扫描 + scope 一致性
+│   ├── hunt_plan_check.py    # hunt 计划/攻击面终态/worker 覆盖校验
+│   ├── hunt_prior_art.py     # NVD prior-art/重复 CVE 候选检查（nvd_http 白名单/缓存/离线 fixture）
+│   ├── hunt_report_check.py  # hunt 报告 CVE 提交规范校验器（证据/JSON 5.x/CWE/CVSS/x_ 字段/秘密）
+│   ├── hunt-check.sh         # hunt 报告校验入口（HUNT_CHECK 哨兵）
+│   ├── hunt-plan-check.sh    # hunt 计划覆盖校验入口（HUNT_PLAN 哨兵）
+│   └── data/cwe-mappable.json # 官方 CWE 编号 → 名称映射（供报告 CWE 名称校验）
 ├── templates/                # poc-template.py / REPORT-CVE.md / MANIFEST.json /
-│                             #   HUNT-SURFACE.md / HUNT-REPORT.md
+│                             #   HUNT-SURFACE.md / HUNT-REPORT.md / HUNT-SCOPE.json
 └── tests/
     ├── run-tests.sh          # 黑盒回归/对抗性测试（含 test_core.py 调用）
     ├── test_core.py          # 进程内核心单测（单遍 probe/缓存/原子写/自动回写/spawn）
