@@ -28,7 +28,7 @@
 | POC | `poc/cve-<id>.py` | 文件名必须含 ID；`_` 开头的辅助文件与 `__init__.py` 除外 |
 | PCAP | `evidence/CVE-<id>.pcap` | 文件名必须含 ID；**不要 `.pcap.sha256` 单文件** |
 | 文档 | `REPORT-CVE-<id>.md` 或 `docs/CVE-<id>.md` | 文件名必须含 ID |
-| 扩展候选文档 | `docs/<种子 CVE>-nvd-candidates.md` | 文件名必须是种子完整 CVE ID + `-nvd-candidates.md`（`nvd-search.sh --write-doc` 严格校验并限制在 `docs/`）；被跳过/未尝试的候选 ID 只能出现在正文，不能用于文件名 |
+| 扩展候选文档 | `docs/<种子 CVE>-nvd-candidates.md` | 文件名必须是种子完整 CVE ID + `-nvd-candidates.md`（沿用旧名以兼容门禁；内容可来自 NVD/CVE.org；`nvd-search.sh --write-doc` 严格校验并限制在 `docs/`）；被跳过/未尝试的候选 ID 只能出现在正文，不能用于文件名 |
 | 契约 | `MANIFEST.json`（项目根） | schema=1；每条漏洞一条记录；见 `templates/MANIFEST.json`；可选 `discovered_from`（种子 ID） |
 | 索引导航 | `README.md`、`INDEX.md`、`SHA256SUMS`、`MAP.tsv` | 唯一允许无 ID 的 `.md`（只做索引，不承载单条判定） |
 | 辅助脚本 | `scripts/`、`tools/`、`_helper.py` | 构建期使用，**交付前归档移出** |

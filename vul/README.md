@@ -28,15 +28,17 @@
   用 `hunt-check.sh` 校验（`HUNT_CHECK: PASS`；可选 `--check-urls`、`--records-out records.json`）。
   `hunt/` 是挖掘工作区，不是复现交付目录。
 - **扩展复现（默认开启，`expand.*`）**：本轮只给一个 CVE 种子并复现完成后，若目标环境可用，
-  自动用 `nvd-search.sh` 到 NVD 按关键词检索（默认 URL 见 `config.json` 的 `expand.query_url`），
-  筛选「同产品 + 版本匹配优先 + 仅 AV:N」的候选（默认上限 `expand.max_candidates=5`）；种子在 NVD
-  无记录或无 CPE 时，会回退用 `MANIFEST.software` / `--keyword` 做应用关键词检索（标 `degraded`，
-  候选按关键词 token 匹配）。符合条件的候选逐条串行（或用 `vulctl.py batch` 在隔离工作区并行调度，
-  冲突资源自动串行、证据与 MANIFEST 原子合并，合并后自动补 title/候选结果/README STATUS 并统一跑门禁）
-  走同样的复现/取证/门禁流程；
-  候选记录在 `docs/<种子 CVE>-nvd-candidates.md`。NVD 响应带版本化持久缓存（TTL/ETag/304，离线
-  fixture 绕过，缓存不存 API key）。
-  环境不可用或检索失败会跳过并如实写明（fail-open）；`expand.enabled=false` 可整体关闭。
+  自动用 `nvd-search.sh` 检索 NVD（`expand.query_url`）与 CVE.org（`expand.cveorg_enabled`，
+  `restapiv1/search`），按 CVE ID 合并两源记录（NVD 字段优先，CVE.org 补齐缺失字段与 NVD 尚无的
+  新记录；种子详情 NVD 不可用/无记录时回退 `cveawg`），筛选「同产品 + 版本匹配优先 + 仅 AV:N」的
+  候选（默认上限 `expand.max_candidates=5`）；种子无记录或无 CPE 时，会回退用 `MANIFEST.software` /
+  `--keyword` 做应用关键词检索（标 `degraded`，候选按关键词 token 匹配）。符合条件的候选逐条串行
+  （或用 `vulctl.py batch` 在隔离工作区并行调度，冲突资源自动串行、证据与 MANIFEST 原子合并，合并后
+  自动补 title/候选结果/README STATUS 并统一跑门禁）走同样的复现/取证/门禁流程；
+  候选记录在 `docs/<种子 CVE>-nvd-candidates.md`。NVD/CVE.org 响应带版本化持久缓存（TTL/ETag/304，
+  CVE.org 搜索 POST 默认 5 分钟 TTL；离线 fixture 绕过，缓存不存 API key）。
+  环境不可用或检索失败会跳过并如实写明（fail-open）；`expand.enabled=false` 可整体关闭，
+  `expand.cveorg_enabled=false` 可只保留 NVD 源。
 
 ## 安装到新机器
 

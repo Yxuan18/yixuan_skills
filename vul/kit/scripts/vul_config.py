@@ -58,6 +58,8 @@ DEFAULTS = {
             "https://nvd.nist.gov/vuln/search"
             "?sortOrder=5&sortDirection=2&keyword={keyword}&resultType=records"
         ),
+        "cveorg_enabled": True,
+        "cveorg_search_url": "https://www.cve.org/restapiv1/search",
         "keyword": "",
         "max_candidates": 5,
         "same_product_only": True,
@@ -281,6 +283,14 @@ def load_config():
     if not isinstance(qurl, str) or not qurl.strip():
         qurl = ed["query_url"]
     exp["query_url"] = qurl.strip()
+    exp["cveorg_enabled"] = (
+        _as_bool(exp.get("cveorg_enabled"), False)
+        if "cveorg_enabled" in exp else ed["cveorg_enabled"]
+    )
+    cveorg_url = exp.get("cveorg_search_url")
+    if not isinstance(cveorg_url, str) or not cveorg_url.strip():
+        cveorg_url = ed["cveorg_search_url"]
+    exp["cveorg_search_url"] = cveorg_url.strip()
     kw = exp.get("keyword")
     if not isinstance(kw, str):
         kw = ""

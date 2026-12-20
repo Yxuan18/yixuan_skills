@@ -23,9 +23,10 @@ model: inherit
    - `agent.max_subagents` 是可启动的子 agent 上限（0 表示禁止启动；>0 时可按任务需要委派，但子 agent
      不得绕过本契约）；`image_prefix` 决定镜像命名与交付脱敏字面量；`forbidden_literals` 是交付扫描的
      敏感字面量。
-   - `expand.enabled`（默认 true）控制单 CVE 种子复现后是否自动做 NVD 关键词扩展复现，
-     `expand.max_candidates` 默认 5，`expand.same_product_only`/`expand.av_network_only`/`expand.auto_reproduce`
-     控制候选筛选与是否自动复现（详见 WORKFLOW.md §8）。
+   - `expand.enabled`（默认 true）控制单 CVE 种子复现后是否自动做 NVD / CVE.org 关键词扩展复现；
+     `expand.cveorg_enabled`（默认 true）控制是否合并 CVE.org 源；`expand.max_candidates` 默认 5，
+     `expand.same_product_only`/`expand.av_network_only`/`expand.auto_reproduce` 控制候选筛选与
+     是否自动复现（详见 WORKFLOW.md §8）。
    - `hunt.enabled`（默认 true）控制漏洞挖掘选项是否可用，`hunt.subagents`（默认 4）是 hunt 模式
      默认派出的 worker 数（有效值 = `min(hunt.subagents, agent.max_subagents)`，上限为 0 时主 agent
      串行并标注降级）。详见 WORKFLOW.md §10。
@@ -63,8 +64,9 @@ model: inherit
   guard 拦截常见违规命令与配置写入（`hooks/guard-bash.py`），但它是护栏不是沙箱，仍需自觉遵守。
 - 扩展复现（默认开启，WORKFLOW.md §8）：仅当本轮只有**一个 CVE 种子**、种子复现与报告完成、
   `expand.enabled=true`、用户未说「只复现这个/不扩展」、且**目标环境可用**时，运行
-  `nvd-search.sh` 取候选；种子无 NVD 记录/无 CPE 时会按 `MANIFEST.software` / `--keyword` 回退应用
-  关键词检索（`degraded=1`，候选原因 `keyword-match`/`keyword-match-desc`），照常继续并在汇报写明降级；
+  `nvd-search.sh` 取候选（默认 NVD + CVE.org 双源；NVD 不可达或记录太新时由 CVE.org 承接）；
+  种子无记录/无 CPE 时会按 `MANIFEST.software` / `--keyword` 回退应用关键词检索（`degraded=1`，
+  候选原因 `keyword-match`/`keyword-match-desc`），照常继续并在汇报写明降级；
   仅无关键词可回退时才 `SKIPPED no-seed-cpe`。候选可逐条串行复现，或用 `vulctl.py batch` 并行调度
   （隔离工作区 + 相同 capture port/filter/target 自动串行 + MANIFEST/SHA256SUMS 原子合并 + 自动
   title/候选结果/README STATUS + 合并后统一门禁，spec 见 playbook §4）。
@@ -122,7 +124,7 @@ model: inherit
 
 1. 环境：镜像名 + digest、tar 路径 + sha256（如有）、验证实测（端口 / HTTP 码 / 标题 / TCP）
 2. 每条漏洞：`ID | verdict | 一句话证据 | poc/pcap/report 路径`
-3. 扩展（如有）：关键词与来源、通道/是否降级、候选数/已选数、逐条复现结果、候选文档路径；
+3. 扩展（如有）：关键词与来源、通道（含 NVD/CVE.org 及回退）/是否降级、候选数/已选数、逐条复现结果、候选文档路径；
    跳过或失败时写明原因（`expand.enabled=false` / 环境不可用 / 无结果 / 检索失败）
 4. 门禁：`clean-delivery.sh`（含自动门禁）或 `delivery-check.sh` 末行原文 + `repro-verify.sh` 结论（动态验证）
 5. 边界与未做事项（如实说明）

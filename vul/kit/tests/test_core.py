@@ -28,6 +28,7 @@ if SCRIPTS not in sys.path:
 
 import vul_common  # noqa: E402
 import vulctl  # noqa: E402
+import cveorg_search  # noqa: E402
 import nvd_cache  # noqa: E402
 import nvd_http  # noqa: E402
 import nvd_parse  # noqa: E402
@@ -353,6 +354,72 @@ def make_429(url="https://nvd.nist.gov/x"):
     import urllib.error
     return urllib.error.HTTPError(url, 429, "Too Many Requests",
                                   {"Retry-After": "7"}, None)
+
+
+def test_cveorg_http_security():
+    import urllib.request
+    secret = "SECRET-NVD-KEY-FOR-HEADER-TEST"
+    captured = []
+
+    class FakeResp:
+        status = 200
+        headers = {"Content-Type": "application/json"}
+
+        def read(self, n=None):
+            return b'{"ok":true}'
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    class FakeOpener:
+        def open(self, req, timeout=None):
+            captured.append(req)
+            return FakeResp()
+
+    def header(req, name):
+        for store in (req.headers, req.unredirected_hdrs):
+            for k, v in store.items():
+                if k.lower() == name.lower():
+                    return v
+        return None
+
+    with Env(NVD_API_KEY=secret):
+        with mock.patch.object(nvd_http.urllib.request, "build_opener",
+                               return_value=FakeOpener()):
+            body = nvd_http.http_get(
+                "https://www.cve.org/restapiv1/search", 5, 1024,
+                "application/json", method="POST",
+                request_body='{"query":"x"}')
+            api_body = nvd_http.http_get(
+                "https://services.nvd.nist.gov/rest/json/cves/2.0?cveId=CVE-2026-1",
+                5, 1024, "application/json")
+    check("CVE.org POST sends body without NVD API key",
+          body == '{"ok":true}' and len(captured) == 2
+          and captured[0].get_method() == "POST"
+          and captured[0].data == b'{"query":"x"}'
+          and header(captured[0], "Content-Type") == "application/json"
+          and header(captured[0], "apiKey") is None,
+          str((captured[0].get_method(), captured[0].data,
+               captured[0].headers)))
+    check("NVD API request still carries apiKey",
+          api_body == '{"ok":true}'
+          and header(captured[1], "apiKey") == secret,
+          str(captured[1].headers))
+
+    handler = nvd_http._SafeRedirectHandler()
+    req = urllib.request.Request(
+        "https://services.nvd.nist.gov/rest/json/cves/2.0",
+        headers={"apiKey": secret, "User-Agent": "test"})
+    new_req = handler.redirect_request(
+        req, None, 302, "Found",
+        {"Location": "https://nvd.nist.gov/vuln/detail/CVE-2026-1"},
+        "https://nvd.nist.gov/vuln/detail/CVE-2026-1")
+    check("redirect strips apiKey off API host",
+          new_req is not None and header(new_req, "apiKey") is None,
+          str(getattr(new_req, "headers", None)))
 
 
 def test_nvd_split_and_filter():
@@ -899,13 +966,274 @@ exit 0
               not any(ln.startswith("save -o") for ln in lines))
 
 
+def test_cveorg_adapter_and_cache():
+    import nvd_search
+    url = "https://www.cve.org/restapiv1/search"
+    check("cache GET key backward compatible",
+          nvd_cache.cache_key(url) == hashlib.sha256(url.encode()).hexdigest())
+    k1 = nvd_cache.cache_key(url, "POST", '{"q":"a"}')
+    k2 = nvd_cache.cache_key(url, "POST", '{"q":"b"}')
+    check("cache POST body keys differ",
+          k1 != k2 and k1 != nvd_cache.cache_key(url))
+
+    with tempfile.TemporaryDirectory() as d:
+        with Env(VUL_NVD_CACHE_DIR=d, VUL_NVD_CACHE_TTL="10",
+                 VUL_NVD_CACHE_DISABLE=None):
+            check("cache POST save A", nvd_cache.save(
+                url, "resp-a", now=1000, ttl=10,
+                method="POST", request_body='{"q":"a"}'))
+            check("cache POST save B", nvd_cache.save(
+                url, "resp-b", now=1000, ttl=10,
+                method="POST", request_body='{"q":"b"}'))
+            ea = nvd_cache.lookup(url, now=1001, method="POST",
+                                  body='{"q":"a"}')
+            eb = nvd_cache.lookup(url, now=1001, method="POST",
+                                  body='{"q":"b"}')
+            check("cache POST bodies isolated",
+                  ea and eb and ea["body"] == "resp-a" and
+                  eb["body"] == "resp-b", str((ea, eb)))
+            check("cache POST does not serve GET",
+                  nvd_cache.lookup(url, now=1001) is None)
+            files = [x for x in os.listdir(d) if x.endswith(".json")]
+            check("cache POST files distinct", len(files) == 2, str(files))
+
+    src = {
+        "cveMetadata": {
+            "cveId": "CVE-2026-930001", "state": "PUBLISHED",
+            "datePublished": "2026-02-01T00:00:00Z",
+        },
+        "containers": {
+            "cna": {
+                "descriptions": [{"lang": "en",
+                                  "value": "TRENDnet TEW-921DAP test"}],
+                "metrics": [{"cvssV4_0": {
+                    "baseScore": 6.9,
+                    "vectorString": "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:L/VI:L/VA:L/SC:N/SI:N/SA:N",
+                }}],
+                "affected": [{
+                    "vendor": "TRENDnet", "product": "TEW-921DAP",
+                    "cpes": ["cpe:2.3:a:trendnet:tew-921dap:*:*:*:*:*:*:*:*"],
+                    "versions": [
+                        {"version": "2.13B02", "status": "affected"},
+                        {"version": "2.18B03", "status": "affected"},
+                    ],
+                }],
+            },
+            "adp": [{"metrics": [{"cvssV3_1": {
+                "baseScore": 9.8, "baseSeverity": "CRITICAL",
+                "vectorString": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+            }}]}],
+        },
+    }
+    rec = cveorg_search.normalize_record("CVE-2026-930001", src)
+    check("CVE.org record metadata/description",
+          rec["id"] == "CVE-2026-930001" and
+          rec["url"] == "https://www.cve.org/CVERecord?id=CVE-2026-930001" and
+          rec["published"].startswith("2026-02-01") and
+          rec["vuln_status"] == "PUBLISHED" and
+          rec["description"] == "TRENDnet TEW-921DAP test" and
+          rec["source"] == "cveorg", str(rec))
+    check("CVE.org prefers v3.1 over v4.0 including ADP",
+          rec["cvss"] and rec["cvss"]["score"] == 9.8 and
+          rec["cvss"]["metric"] == "cvssV3_1" and rec["cvss"]["av"] == "N",
+          str(rec["cvss"]))
+    exact = [m for m in rec["cpes"] if m.get("version") == "2.13B02"]
+    check("CVE.org affected versions become exact CPE matches",
+          len(exact) == 1 and exact[0]["product"] == "tew-921dap" and
+          nvd_parse.cpe_version_status(exact[0], "2.13B02") == "match" and
+          nvd_parse.cpe_version_status(exact[0], "1.0") == "mismatch",
+          str(rec["cpes"]))
+
+    src2 = {
+        "cveMetadata": {"cveId": "CVE-2026-930002",
+                        "state": "PUBLISHED",
+                        "datePublished": "2026-02-02T00:00:00Z"},
+        "containers": {"cna": {
+            "descriptions": [{"lang": "en", "value": "range record"}],
+            "cpeApplicability": [
+                {"nodes": [
+                    {"negate": False, "cpeMatch": [{
+                        "vulnerable": True,
+                        "criteria": "cpe:2.3:o:dlink:dir-816l_firmware:*:*:*:*:*:*:*:*",
+                        "versionStartIncluding": "2.00",
+                        "versionEndIncluding": "2.06b01",
+                    }]},
+                    {"negate": True, "cpeMatch": [{
+                        "vulnerable": True,
+                        "criteria": "cpe:2.3:o:dlink:dir-999:*:*:*:*:*:*:*:*",
+                    }]},
+                ]},
+                {"negate": True, "nodes": [{
+                    "cpeMatch": [{
+                        "vulnerable": True,
+                        "criteria": "cpe:2.3:o:dlink:dir-negated:*:*:*:*:*:*:*:*",
+                    }],
+                }]},
+            ],
+        }},
+    }
+    rec2 = cveorg_search.normalize_record("CVE-2026-930002", src2)
+    check("CVE.org cpeApplicability range mapped and negate skipped",
+          len(rec2["cpes"]) == 1 and
+          rec2["cpes"][0]["version_start_incl"] == "2.00" and
+          rec2["cpes"][0]["version_end_incl"] == "2.06b01" and
+          nvd_parse.cpe_version_status(rec2["cpes"][0], "2.06b01") == "match",
+          str(rec2["cpes"]))
+    check("CVE.org description/rejected handling",
+          cveorg_search.normalize_record("CVE-2026-930003", {
+              "cveMetadata": {"cveId": "CVE-2026-930003", "state": "REJECTED"},
+              "containers": {"cna": {"rejectedReasons": [
+                  {"lang": "en", "value": "rejected reason"}]}},
+          })["description"] == "rejected reason")
+
+    src3 = {
+        "cveMetadata": {"cveId": "CVE-2026-930004", "state": "PUBLISHED",
+                        "datePublished": "2026-02-03T00:00:00Z"},
+        "containers": {"cna": {"affected": [{
+            "vendor": "Acme", "product": "Widget",
+            "versions": [
+                {"version": "0", "status": "affected", "lessThan": "*"},
+                {"version": "1.0", "status": "affected",
+                 "lessThanOrEqual": "*"},
+                {"version": "*", "status": "affected"},
+                {"version": "n/a", "status": "affected"},
+            ],
+        }]}},
+    }
+    rec3 = cveorg_search.normalize_record("CVE-2026-930004", src3)
+    start0 = [m for m in rec3["cpes"]
+              if m.get("version") == "*" and m.get("version_start_incl") == "0"]
+    start1 = [m for m in rec3["cpes"]
+              if m.get("version") == "1.0" or
+              (m.get("version") == "*" and m.get("version_start_incl") == "1.0")]
+    wild = [m for m in rec3["cpes"]
+            if m.get("version") == "*" and not m.get("version_start_incl")]
+    check("CVE.org sentinel bounds/versions stay unbounded",
+          len(rec3["cpes"]) == 3
+          and start0 and not start0[0].get("version_end_excl")
+          and nvd_parse.cpe_version_status(start0[0], "2.0") == "match"
+          and start1 and not start1[0].get("version_end_incl")
+          and nvd_parse.cpe_version_status(start1[0], "2.0") == "match"
+          and wild
+          and nvd_parse.cpe_version_status(wild[0], "2.0") == "unknown"
+          and all(m.get("version") != "n/a" for m in rec3["cpes"]),
+          str(rec3["cpes"]))
+
+    rec4 = cveorg_search.normalize_record("CVE-2026-930005", {
+        "cveMetadata": {"cveId": "CVE-2026-930005", "state": "PUBLISHED",
+                        "datePublished": "2026-02-04T00:00:00Z"},
+        "containers": {"cna": {"metrics": [{"cvssV3_1": {
+            "vectorString": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+        }}]}},
+    })
+    check("CVE.org vector without baseScore still yields AV",
+          rec4["cvss"] and rec4["cvss"]["score"] is None
+          and rec4["cvss"]["av"] == "N", str(rec4["cvss"]))
+
+    calls = []
+    def fake_fetch(kind, url, timeout, max_bytes, accept, **kwargs):
+        calls.append((kind, url, kwargs))
+        return json.dumps({
+            "searchMetadata": {"searchStatus": "ok"},
+            "resultsTotal": 2,
+            "data": [
+                {"_id": "CVE-2026-930001", "_source": src},
+                {"_id": "CVE-2026-930002", "_source": src2},
+            ],
+        })
+    with mock.patch.object(cveorg_search.nvd_http, "fetch_text",
+                           side_effect=fake_fetch):
+        recs, total = cveorg_search.search_records("TRENDnet TEW-921DAP", 5, [])
+    check("CVE.org search parses records and POST body",
+          set(recs) == {"CVE-2026-930001", "CVE-2026-930002"} and total == 2
+          and calls[0][0] == "cveorg-search" and
+          calls[0][2].get("method") == "POST" and
+          '"query":"TRENDnet TEW-921DAP"' in calls[0][2].get("request_body", ""),
+          str(calls))
+
+    page_calls = []
+    def fake_paged(kind, url, timeout, max_bytes, accept, **kwargs):
+        body = json.loads(kwargs["request_body"])
+        page_calls.append(body)
+        item = ({"_id": "CVE-2026-930001", "_source": src}
+                if len(page_calls) == 1 else
+                {"_id": "CVE-2026-930002", "_source": src2})
+        return json.dumps({"searchMetadata": {"searchStatus": "ok"},
+                           "resultsTotal": 2, "data": [item]})
+    with mock.patch.object(cveorg_search.nvd_http, "fetch_text",
+                           side_effect=fake_paged):
+        recs2, total2 = cveorg_search.search_records(
+            "x", 5, [], page_size=1, max_pages=2)
+    check("CVE.org search pagination uses from=0/1",
+          set(recs2) == {"CVE-2026-930001", "CVE-2026-930002"} and
+          total2 == 2 and [c["from"] for c in page_calls] == [0, 1],
+          str(page_calls))
+
+    with mock.patch.object(
+            cveorg_search.nvd_http, "fetch_text",
+            return_value=json.dumps({
+                "searchMetadata": {"searchStatus": "error",
+                                   "errors": [{"message": "bad query"}]},
+                "resultsTotal": 0, "data": []})):
+        try:
+            cveorg_search.search_records("x", 5, [])
+            bad_status = ""
+        except nvd_http.FetchError as e:
+            bad_status = str(e)
+    check("CVE.org non-ok search status raises",
+          "bad query" in bad_status, bad_status)
+
+    detail_calls = []
+    def fake_detail(kind, url, timeout, max_bytes, accept, **kwargs):
+        detail_calls.append((kind, url, kwargs))
+        return json.dumps(src)
+    with mock.patch.object(cveorg_search.nvd_http, "fetch_text",
+                           side_effect=fake_detail):
+        seed_rec = cveorg_search.fetch_record("CVE-2026-930001", 5)
+    check("CVE.org seed detail GET/cveawg URL",
+          seed_rec["id"] == "CVE-2026-930001" and
+          detail_calls[0][0] == "cveorg-detail" and
+          detail_calls[0][1].endswith("/CVE-2026-930001"), str(detail_calls))
+
+    nvd_rec = {
+        "id": "CVE-2026-930001", "published": "2026-01-01",
+        "vuln_status": "Analyzed", "description": "nvd desc",
+        "cvss": {"score": 9.8, "vector": "AV:N", "av": "N"},
+        "cpes": [{"vendor": "nvd"}], "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-930001",
+    }
+    merged = nvd_search._merge_records(nvd_rec, rec)
+    check("merge prefers NVD fields and fills missing CPE",
+          merged["description"] == "nvd desc" and
+          merged["cvss"]["score"] == 9.8 and
+          merged["cpes"] == [{"vendor": "nvd"}], str(merged))
+    sparse_nvd = {"id": "CVE-2026-930001", "published": "",
+                  "vuln_status": "", "description": "",
+                  "cvss": None, "cpes": [], "url": ""}
+    merged2 = nvd_search._merge_records(sparse_nvd, rec)
+    check("merge uses CVE.org when NVD fields missing",
+          merged2["description"] == "TRENDnet TEW-921DAP test" and
+          merged2["cvss"]["score"] == 9.8 and
+          len(merged2["cpes"]) == len(rec["cpes"]), str(merged2))
+
+    v40 = {"cvssMetricV40": [{"type": "Primary", "cvssData": {
+        "baseScore": 8.8,
+        "vectorString": "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N",
+    }}]}
+    picked = nvd_parse._pick_cvss(v40)
+    check("NVD parser supports CVSS v4.0",
+          picked and picked["score"] == 8.8 and picked["av"] == "N",
+          str(picked))
+
+
 def main():
     print("== core in-process tests ==")
     tests = [
         ("pcap_probe", test_pcap_probe),
         ("cache_basic_and_ttl", test_cache_basic_and_ttl),
         ("cache_http_flow_and_api_key", test_cache_http_flow_and_api_key),
+        ("cveorg_http_security", test_cveorg_http_security),
         ("nvd_split_and_filter", test_nvd_split_and_filter),
+        ("cveorg_adapter_and_cache", test_cveorg_adapter_and_cache),
         ("auto_title_candidate_readme", test_auto_title_and_candidate_readme),
         ("atomic_write_fault", test_atomic_write_fault),
         ("evidence_archive_streaming_fault", test_evidence_archive_streaming_fault),

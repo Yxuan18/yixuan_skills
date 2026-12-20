@@ -20,9 +20,10 @@ $KIT/                         # 本目录
 │   ├── vulctl.py             # 单进程引擎：gate/preflight/repro-verify/status/clean-delivery +
 │   │                         #   原子合并/流式归档 + batch 调度（合并后统一门禁）
 │   ├── config.sh             # 配置查看入口
-│   ├── nvd_search.py         # NVD 扩展检索入口（编排）
-│   ├── nvd_http.py           # NVD 网络访问/白名单/重定向/离线 fixture/缓存接入
-│   ├── nvd_cache.py          # NVD 持久缓存（TTL/ETag/304/429/损坏恢复/版本迁移）
+│   ├── nvd_search.py         # NVD / CVE.org 扩展检索入口（编排/合并）
+│   ├── cveorg_search.py      # CVE.org restapiv1/search + cveawg 详情适配（CVE JSON 5.x）
+│   ├── nvd_http.py           # 网络访问/白名单/重定向/离线 fixture/缓存接入
+│   ├── nvd_cache.py          # 持久缓存（GET URL / POST method+body key；TTL/ETag/304/损坏恢复）
 │   ├── nvd_parse.py          # NVD 响应解析 + CPE/版本归一
 │   ├── nvd_policy.py         # 项目扫描 + 候选筛选（同产品/版本优先/仅 AV:N）
 │   ├── nvd_output.py         # JSON/人类输出 + 候选文档

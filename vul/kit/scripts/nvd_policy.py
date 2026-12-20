@@ -124,7 +124,8 @@ def evaluate_candidates(ordered_ids, api_records, ctx):
         cv = rec.get("cvss") if rec else None
         entry = {
             "id": cid,
-            "url": "https://nvd.nist.gov/vuln/detail/" + cid,
+            "url": ((rec or {}).get("url")
+                    or "https://nvd.nist.gov/vuln/detail/" + cid),
             "published": rec.get("published", "") if rec else "",
             "cvss": cv.get("score") if cv else None,
             "vector": cv.get("vector", "") if cv else "",

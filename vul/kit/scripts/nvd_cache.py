@@ -5,8 +5,10 @@ Cache directory: $VUL_NVD_CACHE_DIR or ${XDG_CACHE_HOME:-$HOME/.cache}/vul-nvd-c
 TTL: $VUL_NVD_CACHE_TTL seconds (default 86400; 0 disables caching; invalid → default)
 Disable: VUL_NVD_CACHE_DISABLE=1/true/yes
 
-Entries are keyed by sha256(URL). The NVD API key is only ever sent in a
-request header, never in the URL, and no request headers are stored in the
+Entries are keyed by sha256(URL) for GET requests (backward compatible) and by
+sha256(method + URL + request body) for POST requests, so different search
+bodies on the same endpoint cannot collide. The NVD API key is only ever sent
+in a request header, never in the URL, and no request headers are stored in the
 cache. Writes are atomic (temp file + fsync + os.replace).
 """
 import datetime
@@ -48,12 +50,34 @@ def enabled():
     return cache_ttl() > 0
 
 
-def cache_key(url):
-    return hashlib.sha256(str(url).encode("utf-8")).hexdigest()
+def _norm_method(method):
+    return str(method or "GET").upper()
 
 
-def cache_path(url):
-    return os.path.join(cache_dir(), cache_key(url) + ".json")
+def _request_body_bytes(body):
+    if body is None:
+        return b""
+    if isinstance(body, bytes):
+        return body
+    return str(body).encode("utf-8")
+
+
+def _request_sha(body):
+    return hashlib.sha256(_request_body_bytes(body)).hexdigest()
+
+
+def cache_key(url, method="GET", body=""):
+    m = _norm_method(method)
+    raw = _request_body_bytes(body)
+    if m == "GET" and not raw:
+        return hashlib.sha256(str(url).encode("utf-8")).hexdigest()
+    return hashlib.sha256(
+        m.encode("utf-8") + b"\n" + str(url).encode("utf-8") + b"\n" + raw
+    ).hexdigest()
+
+
+def cache_path(url, method="GET", body=""):
+    return os.path.join(cache_dir(), cache_key(url, method, body) + ".json")
 
 
 def _discard(path):
@@ -81,15 +105,20 @@ def _parse_ts(v):
     return None
 
 
-def _entry_from_data(data, url, now, path):
+def _entry_from_data(data, url, now, path, method="GET", request_body=""):
     """Validate/migrate a parsed cache document. Returns entry or None."""
     if not isinstance(data, dict):
         _discard(path)
         return None
+    m = _norm_method(method)
+    req_sha = _request_sha(request_body)
     ver = data.get("cache_version")
     if ver is None:
         ver = data.get("version")
     if ver == LEGACY_VERSION:
+        if m != "GET" or req_sha != _request_sha(""):
+            _discard(path)
+            return None
         entry = _migrate_legacy(data, url, now)
         if entry is None:
             _discard(path)
@@ -102,6 +131,19 @@ def _entry_from_data(data, url, now, path):
         return None
     body = data.get("body")
     if not isinstance(body, str) or data.get("url") != url:
+        _discard(path)
+        return None
+    stored_method = _norm_method(data.get("method") or "GET")
+    if stored_method != m:
+        _discard(path)
+        return None
+    stored_req = data.get("request_sha256")
+    if stored_req is not None:
+        if str(stored_req) != req_sha:
+            _discard(path)
+            return None
+    elif m != "GET" or req_sha != _request_sha(""):
+        # Old v2 entries only exist for GET; never accept them for a POST.
         _discard(path)
         return None
     fetched_at = _parse_ts(data.get("fetched_at"))
@@ -119,6 +161,8 @@ def _entry_from_data(data, url, now, path):
     return {
         "cache_version": CACHE_VERSION,
         "url": url,
+        "method": m,
+        "request_sha256": req_sha,
         "fetched_at": fetched_at,
         "expires_at": expires_at,
         "etag": etag if isinstance(etag, str) else "",
@@ -147,6 +191,8 @@ def _migrate_legacy(data, url, now):
     return {
         "cache_version": CACHE_VERSION,
         "url": url,
+        "method": "GET",
+        "request_sha256": _request_sha(""),
         "fetched_at": fetched,
         "expires_at": expires,
         "etag": etag if isinstance(etag, str) else "",
@@ -164,6 +210,8 @@ def _write_entry(path, entry):
         payload = {
             "cache_version": CACHE_VERSION,
             "url": entry["url"],
+            "method": entry.get("method", "GET"),
+            "request_sha256": entry.get("request_sha256", _request_sha("")),
             "fetched_at": entry["fetched_at"],
             "expires_at": entry["expires_at"],
             "etag": entry.get("etag", ""),
@@ -190,13 +238,13 @@ def _write_entry(path, entry):
         return False
 
 
-def lookup(url, now=None):
+def lookup(url, now=None, method="GET", body=""):
     """Return cached entry dict with `fresh` flag, or None on miss/corruption."""
     if not enabled():
         return None
     if now is None:
         now = time.time()
-    path = cache_path(url)
+    path = cache_path(url, method, body)
     try:
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
@@ -205,7 +253,7 @@ def lookup(url, now=None):
     except (OSError, ValueError, UnicodeDecodeError):
         _discard(path)
         return None
-    return _entry_from_data(data, url, now, path)
+    return _entry_from_data(data, url, now, path, method, body)
 
 
 def conditional_headers(entry):
@@ -219,7 +267,8 @@ def conditional_headers(entry):
     return h
 
 
-def save(url, body, etag="", last_modified="", now=None, ttl=None):
+def save(url, body, etag="", last_modified="", now=None, ttl=None,
+         method="GET", request_body=""):
     """Store a message body. Returns True on success; cache errors never break callers."""
     if not enabled() or not isinstance(body, str):
         return False
@@ -227,9 +276,12 @@ def save(url, body, etag="", last_modified="", now=None, ttl=None):
         now = time.time()
     if ttl is None:
         ttl = cache_ttl()
+    m = _norm_method(method)
     entry = {
         "cache_version": CACHE_VERSION,
         "url": url,
+        "method": m,
+        "request_sha256": _request_sha(request_body),
         "fetched_at": float(now),
         "expires_at": float(now) + float(ttl),
         "etag": etag if isinstance(etag, str) else "",
@@ -237,10 +289,11 @@ def save(url, body, etag="", last_modified="", now=None, ttl=None):
         "body": body,
         "sha256": hashlib.sha256(body.encode("utf-8")).hexdigest(),
     }
-    return _write_entry(cache_path(url), entry)
+    return _write_entry(cache_path(url, m, request_body), entry)
 
 
-def refresh(url, entry, etag=None, last_modified=None, now=None, ttl=None):
+def refresh(url, entry, etag=None, last_modified=None, now=None, ttl=None,
+            method="GET", request_body=""):
     """Revalidate an existing entry (304): keep body, update TTL/validators."""
     if not enabled() or not entry:
         return False
@@ -248,9 +301,12 @@ def refresh(url, entry, etag=None, last_modified=None, now=None, ttl=None):
         now = time.time()
     if ttl is None:
         ttl = cache_ttl()
+    m = _norm_method(method)
     new_entry = {
         "cache_version": CACHE_VERSION,
         "url": url,
+        "method": m,
+        "request_sha256": _request_sha(request_body),
         "fetched_at": float(now),
         "expires_at": float(now) + float(ttl),
         "etag": entry.get("etag", "") if etag is None else str(etag),
@@ -259,4 +315,4 @@ def refresh(url, entry, etag=None, last_modified=None, now=None, ttl=None):
         "body": entry["body"],
         "sha256": entry["sha256"],
     }
-    return _write_entry(cache_path(url), new_entry)
+    return _write_entry(cache_path(url, m, request_body), new_entry)

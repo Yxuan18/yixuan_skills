@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
-"""NVD keyword expansion search helper for the vul kit.
+"""NVD / CVE.org keyword expansion search helper for the vul kit.
 
-职责：给定一个种子 CVE，先用 NVD API 2.0 cveId 详情查种子 CPE/product，再按配置
-``expand.query_url`` 抓取应用关键词搜索结果；解析 CVE 列表，用 NVD API 2.0 做结构化
-补强（候选记录），筛选「同产品 + 版本匹配优先 + 仅 AV:N」候选，排除种子与项目已有 ID，
-取前 ``expand.max_candidates`` 条。种子无记录/无 CPE 时回退应用关键词检索（候选按关键词
-token 匹配并标 degraded）；本脚本不做任何复现动作、不写交付物之外的文件。
+职责：给定一个种子 CVE，先用 NVD API 2.0 cveId 详情查种子 CPE/product（失败/无记录时
+用 CVE.org 公开的 cveawg 详情回退），再并行检索 NVD 网页、NVD API keywordSearch 与
+CVE.org restapiv1/search，按 CVE ID 合并两源记录（NVD 字段优先，CVE.org 补齐缺失字段
+与 NVD 尚无的新记录）；筛选「同产品 + 版本匹配优先 + 仅 AV:N」候选，排除种子与项目已有
+ID，取前 ``expand.max_candidates`` 条。种子无记录/无 CPE 时回退应用关键词检索（候选按
+关键词 token 匹配并标 degraded）；本脚本不做任何复现动作、不写交付物之外的文件。
 
 人类模式末行哨兵：
-  NVD_SEARCH: OK found=<n> selected=<m> channel=<web|api> keyword=<k>[ degraded=1]
+  NVD_SEARCH: OK found=<n> selected=<m> channel=<web|api|cveorg|web+cveorg|api+cveorg> keyword=<k>[ degraded=1]
   NVD_SEARCH: EMPTY keyword=<k>
   NVD_SEARCH: SKIPPED disabled
   NVD_SEARCH: FAIL <reason>
@@ -21,21 +22,26 @@ token 匹配并标 degraded）；本脚本不做任何复现动作、不写交�
   VUL_NVD_FIXTURE_HTML=<path|->     网页搜索 fixture（- 表示模拟失败）
   VUL_NVD_FIXTURE_API_DETAIL=<path|->  NVD API cveId 详情 fixture
   VUL_NVD_FIXTURE_API_SEARCH=<path|->  NVD API keywordSearch fixture
+  VUL_CVEORG_FIXTURE_SEARCH=<path|-> CVE.org restapiv1/search response fixture
+  VUL_CVEORG_FIXTURE_DETAIL=<path|-> CVE Services record detail fixture
 
 缓存（仅真实网络；离线 fixture 永远绕过缓存）：
   VUL_NVD_CACHE_DIR=<dir>           覆盖缓存目录（默认 $XDG_CACHE_HOME/vul-nvd-cache）
   VUL_NVD_CACHE_TTL=<秒>            缓存 TTL（默认 86400；0 禁用）
   VUL_NVD_CACHE_DISABLE=1           禁用缓存
+  VUL_CVEORG_CACHE_TTL=<秒>         CVE.org 搜索 POST 缓存 TTL（默认 300；0 禁用）
 
 安全边界：
-  - 仅允许 https 访问 nvd.nist.gov / services.nvd.nist.gov（含重定向目标）
+  - 仅允许 https 访问 nvd.nist.gov / services.nvd.nist.gov / www.cve.org /
+    cveawg.mitre.org（含重定向目标）
   - 固定超时、响应大小上限，Accept-Encoding: identity，不重试、不跟随外部链接
   - NVD_API_KEY 仅从环境变量读取，绝不写入输出/日志/缓存
   - 外部响应内容仅当作数据处理，不解释执行
 
 模块划分：nvd_http（网络/缓存接入）、nvd_parse（解析/版本）、nvd_policy（筛选）、
-nvd_output（JSON/人类/Markdown）、nvd_cache（持久缓存）；本文件保留入口并 re-export
-既有公共符号，保证旧调用方 `import nvd_search` 兼容。
+nvd_output（JSON/人类/Markdown）、nvd_cache（持久缓存）、cveorg_search（CVE.org
+检索与 CVE JSON 5.x 适配）；本文件保留入口并 re-export 既有公共符号，保证旧调用方
+`import nvd_search` 兼容。
 """
 
 import argparse
@@ -45,11 +51,13 @@ import os
 import re
 import sys
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
+import cveorg_search  # noqa: E402
 import nvd_cache  # noqa: E402,F401
 import vul_config  # noqa: E402
 from nvd_http import (  # noqa: E402,F401
@@ -127,9 +135,12 @@ def _base_result(seed):
         "keyword": "",
         "keyword_source": "",
         "query_url": "",
+        "cveorg_query_url": "",
         "fetched_at": "",
         "channel": "",
         "degraded": "",
+        "sources": [],
+        "source_errors": {},
         "total_found": 0,
         "selected": [],
         "candidates": [],
@@ -219,6 +230,40 @@ def fetch_api_search(keyword, timeout, warnings):
     return records, total
 
 
+def _merge_records(nvd_rec, cve_rec):
+    """Prefer NVD fields, filling only missing values from a CVE.org record."""
+    merged = dict(nvd_rec)
+    for key in ("published", "vuln_status", "description", "url"):
+        if not merged.get(key) and cve_rec.get(key):
+            merged[key] = cve_rec[key]
+    nvd_cvss = merged.get("cvss")
+    cve_cvss = cve_rec.get("cvss")
+    if not nvd_cvss and cve_cvss:
+        merged["cvss"] = dict(cve_cvss)
+    elif isinstance(nvd_cvss, dict) and isinstance(cve_cvss, dict):
+        cv = dict(nvd_cvss)
+        for key in ("score", "vector", "av", "severity", "metric"):
+            if cv.get(key) in (None, "") and cve_cvss.get(key) not in (None, ""):
+                cv[key] = cve_cvss[key]
+        merged["cvss"] = cv
+    if not merged.get("cpes") and cve_rec.get("cpes"):
+        merged["cpes"] = cve_rec["cpes"]
+    return merged
+
+
+def _seed_products_from(record):
+    products = set()
+    product_list = []
+    for match in (record or {}).get("cpes", []) or []:
+        if not isinstance(match, dict):
+            continue
+        pair = (norm_vendor(match.get("vendor")), norm_product(match.get("product")))
+        if pair[1] and pair not in products:
+            products.add(pair)
+            product_list.append(pair)
+    return products, product_list
+
+
 def run_search(args, cfg):
     exp = cfg.get("expand", {})
     seed = args.seed.strip().upper()
@@ -244,13 +289,26 @@ def run_search(args, cfg):
         return base, EXIT_OK
 
     timeout = int(exp.get("timeout_secs", 30))
+    cveorg_enabled = bool(exp.get("cveorg_enabled", True))
+    cveorg_search_url = str(
+        exp.get("cveorg_search_url") or cveorg_search.CVEORG_SEARCH_URL
+    ).strip()
+    if cveorg_enabled:
+        try:
+            check_url(cveorg_search_url)
+        except FetchError as e:
+            warnings.append(f"CVE.org 搜索 URL 非法，已跳过 CVE.org: {e}")
+            base["source_errors"]["cveorg-config"] = str(e)
+            cveorg_enabled = False
+
     keyword = _one_line(args.keyword or "").strip()
     ksource = "arg" if keyword else ""
     if not keyword and exp.get("keyword"):
         keyword = _one_line(str(exp["keyword"])).strip()
         ksource = "config" if keyword else ""
 
-    # Step 1: seed detail via NVD API 2.0 (CPE + product for keyword and same-product filter).
+    # Step 1: seed detail via NVD API 2.0, falling back to CVE Services
+    # (cveawg) when NVD has no record or is unavailable.
     seed_record = None
     seed_err = None
     try:
@@ -268,18 +326,46 @@ def run_search(args, cfg):
         seed_err = str(e)
         warnings.append(f"种子详情获取失败: {seed_err}")
 
-    seed_products = set()
-    seed_product_list = []
     if seed_record is None and seed_err is None:
         warnings.append("NVD 无该种子记录")
-    if seed_record:
-        for m in seed_record.get("cpes", []):
-            pair = (norm_vendor(m.get("vendor")), norm_product(m.get("product")))
-            if pair[1] and pair not in seed_products:
-                seed_products.add(pair)
-                seed_product_list.append(pair)
+    if seed_record is None and cveorg_enabled:
+        try:
+            cveorg_seed = cveorg_search.fetch_record(seed, timeout)
+        except Exception as e:
+            warnings.append(f"CVE.org 种子详情获取失败: {e}")
+        else:
+            if cveorg_seed:
+                seed_record = cveorg_seed
+                warnings.append("使用 CVE.org 种子详情回退")
+
+    seed_products, seed_product_list = _seed_products_from(seed_record)
+    # NVD can publish a record before its CPE analysis is complete. If the
+    # NVD seed record exists but has no usable CPE, let CVE.org supply the
+    # missing CPEs (NVD fields still win for everything else).
+    if (seed_record is not None and not seed_products and cveorg_enabled
+            and seed_record.get("source") != "cveorg"):
+        try:
+            cveorg_seed = cveorg_search.fetch_record(seed, timeout)
+        except Exception as e:
+            warnings.append(f"CVE.org 种子详情补全失败: {e}")
+        else:
+            if cveorg_seed:
+                cveorg_products, _ = _seed_products_from(cveorg_seed)
+                if cveorg_products:
+                    merged_seed = _merge_records(seed_record, cveorg_seed)
+                    if seed_record.get("cpes"):
+                        # _merge_records only fills an empty cpes field; the
+                        # NVD field may be non-empty yet unusable (no product).
+                        merged_seed["cpes"] = cveorg_seed["cpes"]
+                    seed_record = merged_seed
+                    seed_products, seed_product_list = _seed_products_from(
+                        cveorg_seed)
+                    warnings.append("使用 CVE.org 种子详情补全 CPE")
     if seed_record is not None and not seed_products:
-        warnings.append("NVD 该种子记录无可用 CPE")
+        if seed_record.get("source") == "cveorg":
+            warnings.append("CVE.org 该种子记录无可用 CPE")
+        else:
+            warnings.append("NVD 该种子记录无可用 CPE")
 
     if not keyword and seed_product_list:
         keyword = seed_product_list[0][1]
@@ -296,7 +382,7 @@ def run_search(args, cfg):
         if seed_err:
             msg += f"（种子 CPE 获取失败: {seed_err}）"
         elif seed_record is None:
-            msg += "（NVD 无该种子记录）"
+            msg += "（NVD/CVE.org 无该种子记录）"
         else:
             msg += "（种子无 CPE product 且 MANIFEST.software 为空；请设置 expand.keyword 或 --keyword）"
         base["error"] = msg
@@ -317,6 +403,12 @@ def run_search(args, cfg):
 
     base["keyword"] = keyword
     base["keyword_source"] = ksource
+    if cveorg_enabled:
+        # Human-facing search page; the POST API endpoint is config-controlled.
+        base["cveorg_query_url"] = (
+            "https://www.cve.org/CVERecord/SearchResults?query="
+            + urllib.parse.quote_plus(keyword)
+        )
 
     qurl_tmpl = str(exp.get("query_url", "") or "")
     if not PLACEHOLDER_RE.search(qurl_tmpl):
@@ -334,26 +426,79 @@ def run_search(args, cfg):
         base["error"] = f"query_url 非法: {e}"
         return base, EXIT_FAIL
 
-    # Primary: NVD web search HTML (configured URL, order preserved).
-    web_ids = []
-    web_err = None
-    try:
-        html = fetch_text(
-            "html", resolved_url, timeout, MAX_HTML_BYTES, "text/html,application/xhtml+xml"
-        )
-        web_ids = parse_web_ids(html)
-        if not web_ids:
-            web_err = "网页未解析出 CVE 链接"
-    except Exception as e:
-        web_err = str(e)
+    # Search NVD web, NVD API, and CVE.org concurrently; each failure is
+    # isolated so one dead/empty source does not block the others.
+    def _web_task():
+        try:
+            html = fetch_text(
+                "html", resolved_url, timeout, MAX_HTML_BYTES,
+                "text/html,application/xhtml+xml",
+            )
+            ids = parse_web_ids(html)
+            if not ids:
+                return [], "网页未解析出 CVE 链接", []
+            return ids, None, []
+        except Exception as e:
+            return [], str(e), []
 
-    # Enrichment / fallback: NVD API 2.0 keywordSearch (paginated).
-    api_records = None
-    api_err = None
-    try:
-        api_records, _api_total = fetch_api_search(keyword, timeout, warnings)
-    except Exception as e:
-        api_err = str(e)
+    def _api_task():
+        local = []
+        try:
+            recs, _total = fetch_api_search(keyword, timeout, local)
+            return recs, None, local
+        except Exception as e:
+            return None, str(e), local
+
+    def _cveorg_task():
+        local = []
+        try:
+            recs, _total = cveorg_search.search_records(
+                keyword, timeout, local, search_url=cveorg_search_url
+            )
+            return recs, None, local
+        except Exception as e:
+            return None, str(e), local
+
+    with ThreadPoolExecutor(max_workers=3 if cveorg_enabled else 2) as pool:
+        fut_web = pool.submit(_web_task)
+        fut_api = pool.submit(_api_task)
+        fut_cve = pool.submit(_cveorg_task) if cveorg_enabled else None
+        web_ids, web_err, local = fut_web.result()
+        warnings.extend(local)
+        api_records, api_err, local = fut_api.result()
+        warnings.extend(local)
+        if fut_cve is not None:
+            cveorg_records, cveorg_err, local = fut_cve.result()
+            warnings.extend(local)
+        else:
+            cveorg_records, cveorg_err = None, None
+
+    if web_err:
+        base["source_errors"]["nvd-web"] = web_err
+    if api_err:
+        base["source_errors"]["nvd-api"] = api_err
+    if cveorg_err:
+        base["source_errors"]["cveorg"] = cveorg_err
+        warnings.append(f"CVE.org 检索失败: {cveorg_err}")
+
+    merged_records = {}
+    if api_records:
+        merged_records.update(api_records)
+    if cveorg_records:
+        for cid, rec in cveorg_records.items():
+            if cid in merged_records:
+                merged_records[cid] = _merge_records(merged_records[cid], rec)
+            else:
+                merged_records[cid] = rec
+
+    api_ids = list(api_records.keys()) if api_records else []
+    cveorg_ids = list(cveorg_records.keys()) if cveorg_records else []
+    if web_ids:
+        base["sources"].append("nvd-web")
+    if api_ids:
+        base["sources"].append("nvd-api")
+    if cveorg_ids:
+        base["sources"].append("cveorg")
 
     degraded = ""
     channel = ""
@@ -361,26 +506,52 @@ def run_search(args, cfg):
     if web_ids:
         channel = "web"
         order_ids = list(web_ids)
+        seen = set(order_ids)
+        order_ids.extend(cid for cid in api_ids if cid not in seen)
+        seen = set(order_ids)
+        order_ids.extend(cid for cid in cveorg_ids if cid not in seen)
         if api_records is None:
-            degraded = f"api-enrichment-failed: {api_err}"
-            api_records = {}
-            warnings.append(f"NVD API 候选补强失败，本次不选候选: {api_err}")
-        else:
-            seen = set(order_ids)
-            order_ids.extend([cid for cid in api_records if cid not in seen])
-            if not api_records:
+            if cveorg_records:
+                warnings.append("NVD API 候选补强失败，使用 CVE.org 记录补强")
+            else:
+                degraded = f"api-enrichment-failed: {api_err}"
+                warnings.append(f"NVD API 候选补强失败，本次不选候选: {api_err}")
+        elif not api_records:
+            if cveorg_records:
+                warnings.append("NVD API 候选补强为空，使用 CVE.org 记录补强")
+            else:
                 degraded = "api-enrichment-empty"
                 warnings.append("NVD API 候选补强为空，无法筛选候选")
-    elif api_records is not None:
-        channel = "api"
-        warnings.append(f"网页搜索不可用/无结果，降级 NVD API keywordSearch: {web_err}")
+        if cveorg_records:
+            channel = "web+cveorg"
+    elif api_records is not None or cveorg_records is not None:
+        if api_records is not None:
+            if api_records and cveorg_records:
+                channel = "api+cveorg"
+            elif cveorg_records:
+                channel = "cveorg"
+            else:
+                channel = "api"
+            if web_err and (api_records or not cveorg_records):
+                warnings.append(
+                    f"网页搜索不可用/无结果，降级 NVD API keywordSearch: {web_err}"
+                )
+        else:
+            channel = "cveorg"
+            warnings.append("NVD 检索不可用，使用 CVE.org 搜索结果")
+        combined_ids = list(api_ids)
+        seen = set(combined_ids)
+        combined_ids.extend(cid for cid in cveorg_ids if cid not in seen)
         order_ids = sorted(
-            api_records.keys(),
-            key=lambda c: (api_records[c].get("published", ""), c),
+            combined_ids,
+            key=lambda c: (merged_records.get(c, {}).get("published", ""), c),
             reverse=True,
         )
     else:
-        base["error"] = f"检索失败（web: {web_err}; api: {api_err}）"
+        parts = [f"web: {web_err}", f"api: {api_err}"]
+        if cveorg_enabled:
+            parts.append(f"cveorg: {cveorg_err}")
+        base["error"] = "检索失败（" + "; ".join(parts) + "）"
         return base, EXIT_FAIL
 
     if same_product_only and not seed_products and not degraded:
@@ -417,17 +588,16 @@ def run_search(args, cfg):
         "max_candidates": max_candidates,
         "degraded": degraded,
     }
-    candidates, selected = evaluate_candidates(unique_ids, api_records, ctx)
+    candidates, selected = evaluate_candidates(unique_ids, merged_records, ctx)
     base["candidates"] = candidates
     base["selected"] = selected
     base["status"] = "OK"
     return base, EXIT_OK
 
-
 def main(argv=None):
     ap = argparse.ArgumentParser(
         prog="nvd-search.sh",
-        description="NVD 关键词扩展检索：解析候选并按同产品/版本优先/仅 AV:N 筛选。",
+        description="NVD / CVE.org 关键词扩展检索：解析候选并按同产品/版本优先/仅 AV:N 筛选。",
         add_help=True,
     )
     ap.add_argument("--seed", required=True, help="种子 CVE（CVE-YYYY-NNNN+）")

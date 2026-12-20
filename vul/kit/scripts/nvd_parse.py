@@ -155,7 +155,7 @@ def cpe_version_status(match, target_ver):
 def _pick_cvss(metrics):
     if not isinstance(metrics, dict):
         return None
-    for key in ("cvssMetricV31", "cvssMetricV30", "cvssMetricV2"):
+    for key in ("cvssMetricV31", "cvssMetricV30", "cvssMetricV40", "cvssMetricV2"):
         arr = metrics.get(key)
         if not isinstance(arr, list) or not arr:
             continue

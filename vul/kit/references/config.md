@@ -45,8 +45,10 @@ bash "$KIT/scripts/config.sh" paths     # 搜索了哪些文件、是否存在
 | `capture.default_max_secs` | `300` | `capture-pcap.sh` / `repro-verify.sh` 单次抓包时长上限 |
 | `hunt.enabled` | `true` | 是否启用漏洞挖掘（hunt）选项；false 时 `/vul:hunt` 与 `--hunt` 拒绝开始并告知用户开启 |
 | `hunt.subagents` | `4` | hunt 模式默认派出的 worker 子 agent 数（1-16）；有效数 = `min(hunt.subagents, agent.max_subagents)`（`agent.max_subagents=0` 时主 agent 串行并标注降级） |
-| `expand.enabled` | `true` | 单 CVE 种子复现后是否自动做 NVD 关键词扩展检索与复现 |
+| `expand.enabled` | `true` | 单 CVE 种子复现后是否自动做 NVD / CVE.org 关键词扩展检索与复现 |
 | `expand.query_url` | 见下 | NVD 检索 URL 模板；`{keyword}`（或 `<keyword>`）替换为 URL 编码关键词；只允许 https 访问 `nvd.nist.gov` / `services.nvd.nist.gov` |
+| `expand.cveorg_enabled` | `true` | 是否同时检索 CVE.org（`restapiv1/search`，种子详情回退 `cveawg`）并合并其记录；显式非法值 fail-closed 关闭，省略时为默认 `true` |
+| `expand.cveorg_search_url` | `https://www.cve.org/restapiv1/search` | CVE.org 搜索后端 URL（POST JSON）；只允许 https 访问白名单主机（默认 `www.cve.org`；详情回退固定 `cveawg.mitre.org`） |
 | `expand.keyword` | `""` | 固定关键词；空则按 种子 CPE product（`_firmware` 归一）→ `MANIFEST.software` 推导；种子无 CPE 时仍可用 `MANIFEST.software` 回退应用关键词检索（降级为关键词匹配） |
 | `expand.max_candidates` | `5` | 最多自动尝试的候选数（0-50；越界钳制） |
 | `expand.same_product_only` | `true` | 只选同产品（CPE vendor+product；`_firmware` 后缀归一）；种子无可用 CPE 时若有关键词（`--keyword`/`expand.keyword`/`MANIFEST.software`）则回退关键词 token 匹配并标 `degraded=seed-cpe-unavailable`，无任何关键词才返回 `SKIPPED no-seed-cpe`；`false` 不做产品过滤 |
@@ -62,6 +64,7 @@ https://nvd.nist.gov/vuln/search?sortOrder=5&sortDirection=2&keyword={keyword}&r
 
 扩展配置支持布尔简写：`{"expand": false}` 等价于 `expand.enabled=false`；`expand` 为非对象/布尔
 或 `expand.enabled` 值无法解析时按 fail-closed 处理（配置报错或关闭扩展），不会静默开启。
+`expand.cveorg_enabled` 默认开启并支持同样的布尔解析；显式写非法值按 fail-closed 关闭 CVE.org 源。
 
 漏洞挖掘配置支持布尔简写：`{"hunt": false}` 等价于 `hunt.enabled=false`；`hunt` 类型非法时
 配置报错，`hunt.enabled` 无法解析时 fail-closed 关闭。hunt 产物与校验见 `WORKFLOW.md` §10 与
@@ -81,11 +84,13 @@ NVD 响应缓存（同样走环境变量，仅真实网络生效；`VUL_NVD_OFFL
 | `VUL_NVD_CACHE_DIR` | `$XDG_CACHE_HOME/vul-nvd-cache` | 缓存目录（`~/.cache/vul-nvd-cache`） |
 | `VUL_NVD_CACHE_TTL` | `86400` | 新鲜期秒数；`0` 禁用缓存读写；非法值回退默认 |
 | `VUL_NVD_CACHE_DISABLE` | 未设置 | `1`/`true`/`yes` 彻底禁用缓存 |
+| `VUL_CVEORG_CACHE_TTL` | `300` | CVE.org 搜索 POST 的新鲜期秒数；`0` 时本次调用绕过缓存；非法值回退默认 |
 
-缓存按 sha256(URL) 命名，条目含版本号、URL、时间戳、ETag/Last-Modified、body 与 sha256 自校验，
-原子写入（0600）；过期后发条件请求（304 只刷新 TTL），损坏/校验不符自动丢弃重抓，未知高版本当作
-miss 不删除，v1 旧格式读取时迁移；`429` 明确报错（含 `Retry-After`）且不自动重试。缓存不存请求头
-或 API key。
+缓存 GET 按 sha256(URL) 命名（保持旧兼容）；CVE.org 搜索 POST 按 sha256(method + URL + request body)
+命名，避免同一 URL 不同关键词相互覆盖。条目含版本号、URL、方法/请求摘要、时间戳、ETag/Last-Modified、
+body 与 sha256 自校验，原子写入（0600）；过期后发条件请求（304 只刷新 TTL），损坏/校验不符自动丢弃
+重抓，未知高版本当作 miss 不删除，v1 旧格式读取时迁移；`429` 明确报错（含 `Retry-After`）且不自动
+重试。缓存不存请求头或 API key。
 
 ## 示例：允许启动子 agent
 

@@ -87,6 +87,9 @@ mkdir -p work docs
 
 - 候选文档必须是 `docs/<种子 CVE>-nvd-candidates.md`（完整种子 ID + 后缀）；`--out` 只能写项目
   `work/` 内。重跑会保留已有「复现结果」节。
+- 检索默认同时使用 NVD 与 CVE.org（`expand.cveorg_enabled=true`）：NVD 不可达或种子/候选尚无 NVD
+  记录时，CVE.org 搜索与 `cveawg` 种子详情可继续完成检索；NVD 字段优先，CVE.org 补齐缺失字段。
+  通道可能为 `web`、`api`、`cveorg`、`web+cveorg`、`api+cveorg`。
 - 末行哨兵：
   - `NVD_SEARCH: SKIPPED disabled` / `NVD_SEARCH: SKIPPED no-seed-cpe` /
     `NVD_SEARCH: SKIPPED recursive-seed` / `NVD_SEARCH: EMPTY ...` / `NVD_SEARCH: FAIL ...` →
@@ -95,6 +98,8 @@ mkdir -p work docs
   - 种子无 NVD 记录/无 CPE，但 `MANIFEST.software`、`expand.keyword` 或 `--keyword` 提供了应用关键词时，
     仍会返回 `NVD_SEARCH: OK ... degraded=1`：按应用关键词回退检索，候选原因用 `keyword-match` /
     `keyword-match-desc`（弱于 CPE 精确匹配）；照常按 `selected` 继续，并在报告/汇报写明降级。
+  - NVD 不可用但 CVE.org 可用时返回 `channel=cveorg`（或与 NVD 并用的 `+cveorg`），这属于源回退而非
+    筛选降级；读取 `--out` JSON 的 `sources` / `source_errors` / `warnings` 在报告/汇报中写明来源与失败原因。
   - `NVD_SEARCH: OK found=N selected=M channel=... keyword=...` → 读 `--out` JSON 的 `selected`
     列表（顺序即优先级，已按版本匹配优先、上限 `expand.max_candidates` 截断）。
 - 若 `expand.auto_reproduce=false`：只保留候选文档，把候选清单交给用户，等确认后再复现。

@@ -64,7 +64,7 @@ fi
 
 # 隔离用户配置与测试 nonce（不要受 ~/.config/vul 或外层环境影响）
 unset VUL_CONFIG DELIVERY_ALLOW_FORBIDDEN DELIVERY_ALLOW_TOPSEC || true
-unset VUL_NVD_FIXTURE_HTML VUL_NVD_FIXTURE_API_DETAIL VUL_NVD_FIXTURE_API_SEARCH NVD_API_KEY || true
+unset VUL_NVD_FIXTURE_HTML VUL_NVD_FIXTURE_API_DETAIL VUL_NVD_FIXTURE_API_SEARCH NVD_API_KEY VUL_CVEORG_FIXTURE_SEARCH VUL_CVEORG_FIXTURE_DETAIL VUL_CVEORG_CACHE_TTL || true
 export VUL_NVD_OFFLINE=1
 export XDG_CONFIG_HOME="$T/xdg"
 mkdir -p "$XDG_CONFIG_HOME"
@@ -205,6 +205,7 @@ done
 for py in "$S"/vul_common.py "$S"/vul_config.py "$S"/vulctl.py \
           "$S"/nvd_cache.py "$S"/nvd_http.py "$S"/nvd_parse.py \
           "$S"/nvd_policy.py "$S"/nvd_output.py "$S"/nvd_search.py \
+          "$S"/cveorg_search.py \
           "$S"/hunt_report_check.py \
           "$S"/hunt_scope.py "$S"/hunt_evidence.py "$S"/hunt_probe.py \
           "$S"/hunt_plan_check.py "$S"/hunt_prior_art.py \
@@ -254,6 +255,10 @@ run "$S/config.sh" get expand.enabled
 assert_out "expand.enabled 默认开启" "True"
 run "$S/config.sh" get expand.max_candidates
 assert_out "expand.max_candidates 默认 5" "5"
+run "$S/config.sh" get expand.cveorg_enabled
+assert_out "expand.cveorg_enabled 默认开启" "True"
+run "$S/config.sh" get expand.cveorg_search_url
+assert_out "expand.cveorg_search_url 默认值" "https://www.cve.org/restapiv1/search"
 run "$S/config.sh" get hunt.enabled
 assert_out "hunt.enabled 默认开启" "True"
 run "$S/config.sh" get hunt.subagents
@@ -1081,6 +1086,59 @@ parts.append("</body></html>")
 open(os.path.join(d, "search.html"), "w").write("\n".join(parts))
 PY
 
+python3 - "$T/nvdfix" <<'PY'
+import json, os, sys
+d = sys.argv[1]
+AV_N = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"
+AV_A = "CVSS:3.1/AV:A/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"
+AV_L = "CVSS:3.1/AV:L/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"
+def cve(cid, published, desc, vector=AV_N, score=9.8, vendor="D-Link",
+        product="DIR-816L", cpes=None, versions=None):
+    if cpes is None:
+        cpes = ["cpe:2.3:o:dlink:dir-816l_firmware:*:*:*:*:*:*:*:*"]
+    if versions is None:
+        versions = [{"version": "2.06b01", "status": "affected"}]
+    return {
+        "cveMetadata": {"cveId": cid, "state": "PUBLISHED",
+                        "datePublished": published},
+        "containers": {"cna": {
+            "descriptions": [{"lang": "en", "value": desc}],
+            "metrics": [{"cvssV3_1": {
+                "baseScore": score, "baseSeverity": "CRITICAL",
+                "vectorString": vector}}],
+            "affected": [{"vendor": vendor, "product": product,
+                          "cpes": cpes, "versions": versions}],
+        }},
+    }
+seed = cve("CVE-2026-900001", "2025-12-01T00:00:00.000Z",
+           "Seed D-Link DIR-816L fixture")
+seed["containers"]["cna"]["cpeApplicability"] = [{"nodes": [{"negate": False,
+    "cpeMatch": [{"vulnerable": True,
+                  "criteria": "cpe:2.3:o:dlink:dir-816l_firmware:*:*:*:*:*:*:*:*",
+                  "versionStartIncluding": "2.00",
+                  "versionEndIncluding": "2.06b01"}]}]}]
+json.dump(seed, open(os.path.join(d, "cveorg_seed.json"), "w"), indent=2)
+search = {
+    "searchMetadata": {"searchStatus": "ok"},
+    "resultsTotal": 3,
+    "data": [
+        {"_id": "CVE-2026-920001", "_source": cve(
+            "CVE-2026-920001", "2026-02-01T10:00:00.000Z",
+            "New CVE.org dir-816l command injection")},
+        {"_id": "CVE-2026-920002", "_source": cve(
+            "CVE-2026-920002", "2026-02-02T10:00:00.000Z",
+            "New CVE.org dir-816l adjacent", vector=AV_A, score=5.0)},
+        {"_id": "CVE-2026-910001", "_source": cve(
+            "CVE-2026-910001", "2026-02-03T10:00:00.000Z",
+            "Conflicting CVE.org view of NVD record", vector=AV_L, score=5.0,
+            vendor="Other", product="Other",
+            cpes=["cpe:2.3:o:other:other:*:*:*:*:*:*:*:*"],
+            versions=[{"version": "1.0", "status": "affected"}])},
+    ],
+}
+json.dump(search, open(os.path.join(d, "cveorg_search.json"), "w"), indent=2)
+PY
+
 gen "$T/nvdproj" "$CVE"
 python3 - "$T/nvdproj/MANIFEST.json" <<'PY'
 import json, sys
@@ -1530,6 +1588,97 @@ assert by["CVE-2026-910007"]["reason"] == "over-limit", by["CVE-2026-910007"]
 assert by["CVE-2026-910007"]["eligible_reason"].startswith("product-unfiltered,av:N"), by["CVE-2026-910007"]
 assert by["CVE-2026-910005"]["reason"] == "av-not-network", by["CVE-2026-910005"]
 ' "$RELAX_OUT"
+
+# CVE.org 与 NVD 双源合并：新漏洞被纳入，NVD 字段优先
+CVEOUT=$(env VUL_NVD_FIXTURE_HTML="$T/nvdfix/search.html" \
+  VUL_NVD_FIXTURE_API_DETAIL="$T/nvdfix/seed.json" \
+  VUL_NVD_FIXTURE_API_SEARCH="$T/nvdfix/search.json" \
+  VUL_CVEORG_FIXTURE_SEARCH="$T/nvdfix/cveorg_search.json" \
+  "$S/nvd-search.sh" --seed "$CVE" --project "$T/nvdproj" --json 2>/dev/null)
+CVEOUT_RC=$?
+if [ "$CVEOUT_RC" -eq 0 ]; then PASS=$((PASS+1)); echo "  [ok]   CVE.org 双源合并检索"
+else FAIL=$((FAIL+1)); echo "  [FAIL] CVE.org 双源合并检索 (rc=$CVEOUT_RC)"; fi
+check_py "CVE.org 双源合并：新 CVE 入候选、NVD 字段优先、通道标记" '
+import json, sys
+d = json.load(sys.stdin)
+assert d["status"] == "OK", d
+assert d["channel"] == "web+cveorg", d["channel"]
+assert d["sources"] == ["nvd-web", "nvd-api", "cveorg"], d["sources"]
+assert d["cveorg_query_url"] == "https://www.cve.org/CVERecord/SearchResults?query=dir-816l", d["cveorg_query_url"]
+assert d["total_found"] == 17, d["total_found"]
+assert "CVE-2026-920001" in d["selected"], d["selected"]
+by = {c["id"]: c for c in d["candidates"]}
+assert by["CVE-2026-920001"]["reason"] == "same-product,av:N,version=match", by["CVE-2026-920001"]
+assert by["CVE-2026-920002"]["reason"] == "av-not-network", by["CVE-2026-920002"]
+assert by["CVE-2026-910001"]["decision"] == "selected", by["CVE-2026-910001"]
+assert by["CVE-2026-910001"]["av"] == "N", by["CVE-2026-910001"]
+assert d["sentinel"].startswith("NVD_SEARCH: OK found=17 selected=5 channel=web+cveorg keyword=dir-816l"), d["sentinel"]
+' "$CVEOUT"
+
+# NVD 不可用 + CVE.org 可用：种子详情与候选中继全部走 CVE.org
+CVEFALLBACK=$(env VUL_NVD_FIXTURE_HTML=- \
+  VUL_NVD_FIXTURE_API_DETAIL=- \
+  VUL_NVD_FIXTURE_API_SEARCH=- \
+  VUL_CVEORG_FIXTURE_SEARCH="$T/nvdfix/cveorg_search.json" \
+  VUL_CVEORG_FIXTURE_DETAIL="$T/nvdfix/cveorg_seed.json" \
+  "$S/nvd-search.sh" --seed "$CVE" --project "$T/nvdproj" --json 2>/dev/null)
+CVEFALLBACK_RC=$?
+if [ "$CVEFALLBACK_RC" -eq 0 ]; then PASS=$((PASS+1)); echo "  [ok]   NVD 不可用时 CVE.org 兜底"
+else FAIL=$((FAIL+1)); echo "  [FAIL] NVD 不可用时 CVE.org 兜底 (rc=$CVEFALLBACK_RC)"; fi
+check_py "CVE.org 兜底：种子详情回退、通道=cveorg、仍按同产品/AV:N 筛选" '
+import json, sys
+d = json.load(sys.stdin)
+assert d["status"] == "OK", d
+assert d["channel"] == "cveorg", d["channel"]
+assert d["sources"] == ["cveorg"], d["sources"]
+assert "nvd-web" in d["source_errors"] and "nvd-api" in d["source_errors"], d["source_errors"]
+assert d["selected"] == ["CVE-2026-920001"], d["selected"]
+by = {c["id"]: c for c in d["candidates"]}
+assert by["CVE-2026-920002"]["reason"] == "av-not-network", by["CVE-2026-920002"]
+assert by["CVE-2026-910001"]["reason"] == "av-not-network", by["CVE-2026-910001"]
+assert any("使用 CVE.org 种子详情回退" in w for w in d["warnings"]), d["warnings"]
+assert d["sentinel"] == "NVD_SEARCH: OK found=3 selected=1 channel=cveorg keyword=dir-816l", d["sentinel"]
+' "$CVEFALLBACK"
+
+# NVD 种子记录存在但尚无 CPE：用 CVE.org 种子详情补全 CPE，不降级为关键词匹配
+SEEDSUP=$(env VUL_NVD_FIXTURE_HTML="$T/nvdfix/search.html" \
+  VUL_NVD_FIXTURE_API_DETAIL="$T/nvdfix/seed_nocpe.json" \
+  VUL_NVD_FIXTURE_API_SEARCH="$T/nvdfix/search.json" \
+  VUL_CVEORG_FIXTURE_SEARCH="$T/nvdfix/cveorg_search.json" \
+  VUL_CVEORG_FIXTURE_DETAIL="$T/nvdfix/cveorg_seed.json" \
+  "$S/nvd-search.sh" --seed "$CVE" --project "$T/nvdproj" --json 2>/dev/null)
+check_py "NVD 种子无 CPE 时用 CVE.org 补全 CPE" '
+import json, sys
+d = json.load(sys.stdin)
+assert d["status"] == "OK", d
+assert d["channel"] == "web+cveorg", d["channel"]
+assert d["total_found"] == 17, d["total_found"]
+assert d["degraded"] == "", d["degraded"]
+assert d["keyword"] == "dir-816l", d["keyword"]
+assert d["keyword_source"] == "cpe", d["keyword_source"]
+assert "CVE-2026-920001" in d["selected"], d["selected"]
+assert any("使用 CVE.org 种子详情补全 CPE" in w for w in d["warnings"]), d["warnings"]
+assert not any("NVD 该种子记录无可用 CPE" in w for w in d["warnings"]), d["warnings"]
+' "$SEEDSUP"
+
+# 关闭 CVE.org：NVD 仍正常且不尝试 CVE.org
+cat > "$T/cfg_expand_nocveorg.json" <<'JSON'
+{"expand":{"cveorg_enabled":false}}
+JSON
+CVEOFF_OUT=$(env VUL_CONFIG="$T/cfg_expand_nocveorg.json" \
+  VUL_NVD_FIXTURE_HTML="$T/nvdfix/search.html" \
+  VUL_NVD_FIXTURE_API_DETAIL="$T/nvdfix/seed.json" \
+  VUL_NVD_FIXTURE_API_SEARCH="$T/nvdfix/search.json" \
+  VUL_CVEORG_FIXTURE_SEARCH="$T/nvdfix/cveorg_search.json" \
+  "$S/nvd-search.sh" --seed "$CVE" --project "$T/nvdproj" --json 2>/dev/null)
+check_py "cveorg_enabled=false 仅使用 NVD" '
+import json, sys
+d = json.load(sys.stdin)
+assert d["status"] == "OK", d
+assert d["channel"] == "web", d["channel"]
+assert "cveorg" not in d["sources"], d["sources"]
+assert d["total_found"] == 15, d["total_found"]
+' "$CVEOFF_OUT"
 
 # 多 CVE 交付 + 候选文档 + discovered_from 仍通过门禁（跳过 ID 只在正文）
 gen "$T/g_multi" "$CVE"
