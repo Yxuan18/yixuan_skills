@@ -10,7 +10,8 @@ $KIT/                         # 本目录
 ├── WORKFLOW.md               # 唯一真源：交付契约 / 命名 / 脚本接口 / 证据 / 安全 / 诚实原则
 ├── playbooks/
 │   ├── image-build.md        # 镜像构建 → 验证 → 导出
-│   └── vuln-reproduce.md     # 起环境 → 抓包 → PoC → 验证 → 报告 → 门禁
+│   ├── vuln-reproduce.md     # 起环境 → 抓包 → PoC → 验证 → 报告 → 门禁
+│   └── vuln-hunt.md          # 漏洞挖掘：攻击面/功能点逐个排查 → 4 worker → CVE 提交规范报告
 ├── references/               # 按需展开的细则（config、命名、环境、瘦身、LAMP、CLI 安装、README）
 ├── scripts/                  # 全部可执行脚本（统一退出码 + 稳定哨兵，见 WORKFLOW §3）
 │   ├── lib.sh                # bash 公共函数（ID_ERE、pcap_packets、config 访问）
@@ -25,8 +26,11 @@ $KIT/                         # 本目录
 │   ├── nvd_parse.py          # NVD 响应解析 + CPE/版本归一
 │   ├── nvd_policy.py         # 项目扫描 + 候选筛选（同产品/版本优先/仅 AV:N）
 │   ├── nvd_output.py         # JSON/人类输出 + 候选文档
-│   └── nvd-search.sh         # 扩展检索入口（expand.*，默认开启；fail-open）
-├── templates/                # poc-template.py / REPORT-CVE.md / MANIFEST.json
+│   ├── nvd-search.sh         # 扩展检索入口（expand.*，默认开启；fail-open）
+│   ├── hunt_report_check.py  # hunt 报告 CVE 提交规范校验器（JSON 5.x/CWE/CVSS/章节/占位符）
+│   └── hunt-check.sh         # hunt 报告校验入口（HUNT_CHECK 哨兵）
+├── templates/                # poc-template.py / REPORT-CVE.md / MANIFEST.json /
+│                             #   HUNT-SURFACE.md / HUNT-REPORT.md
 └── tests/
     ├── run-tests.sh          # 黑盒回归/对抗性测试（含 test_core.py 调用）
     ├── test_core.py          # 进程内核心单测（单遍 probe/缓存/原子写/自动回写/spawn）

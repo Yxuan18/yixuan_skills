@@ -43,6 +43,8 @@ bash "$KIT/scripts/config.sh" paths     # 搜索了哪些文件、是否存在
 | `agent.max_subagents` | `5` | 允许 agent 启动的子 agent 上限；`0` 禁止启动 |
 | `agent.instructions` | 示例见下 | 附加给 `docker-image-builder` agent 的指令列表（字符串也可） |
 | `capture.default_max_secs` | `300` | `capture-pcap.sh` / `repro-verify.sh` 单次抓包时长上限 |
+| `hunt.enabled` | `true` | 是否启用漏洞挖掘（hunt）选项；false 时 `/vul:hunt` 与 `--hunt` 拒绝开始并告知用户开启 |
+| `hunt.subagents` | `4` | hunt 模式默认派出的 worker 子 agent 数（1-16）；有效数 = `min(hunt.subagents, agent.max_subagents)`（`agent.max_subagents=0` 时主 agent 串行并标注降级） |
 | `expand.enabled` | `true` | 单 CVE 种子复现后是否自动做 NVD 关键词扩展检索与复现 |
 | `expand.query_url` | 见下 | NVD 检索 URL 模板；`{keyword}`（或 `<keyword>`）替换为 URL 编码关键词；只允许 https 访问 `nvd.nist.gov` / `services.nvd.nist.gov` |
 | `expand.keyword` | `""` | 固定关键词；空则按 种子 CPE product（`_firmware` 归一）→ `MANIFEST.software` 推导；种子无 CPE 时仍可用 `MANIFEST.software` 回退应用关键词检索（降级为关键词匹配） |
@@ -60,6 +62,10 @@ https://nvd.nist.gov/vuln/search?sortOrder=5&sortDirection=2&keyword={keyword}&r
 
 扩展配置支持布尔简写：`{"expand": false}` 等价于 `expand.enabled=false`；`expand` 为非对象/布尔
 或 `expand.enabled` 值无法解析时按 fail-closed 处理（配置报错或关闭扩展），不会静默开启。
+
+漏洞挖掘配置支持布尔简写：`{"hunt": false}` 等价于 `hunt.enabled=false`；`hunt` 类型非法时
+配置报错，`hunt.enabled` 无法解析时 fail-closed 关闭。hunt 产物与校验见 `WORKFLOW.md` §10 与
+`playbooks/vuln-hunt.md`；默认 4 个 worker 仍受 `agent.max_subagents` 硬上限约束。
 
 扩展行为与筛选规则见 `WORKFLOW.md` §8。`NVD_API_KEY` 是环境变量（不是配置键），只用于提高 NVD API
 限速配额（无 key 5 次/30s，有 key 50 次/30s），不要写进仓库、日志或缓存。
@@ -93,6 +99,20 @@ miss 不删除，v1 旧格式读取时迁移；`429` 明确报错（含 `Retry-A
 ```
 
 agent 启动第一件事会执行 `config.sh show` 并遵守 `agent.instructions`；`max_subagents=0` 时禁止启动子 agent。
+
+## 示例：关闭/调整漏洞挖掘（hunt）
+
+```json
+{
+  "hunt": {
+    "enabled": true,
+    "subagents": 4
+  }
+}
+```
+
+`subagents` 是默认 worker 数（1-16），实际并发还受 `agent.max_subagents` 上限约束；
+`enabled=false` 时 hunt 选项被关闭。
 
 ## 示例：换掉镜像前缀
 

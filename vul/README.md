@@ -1,7 +1,10 @@
-# vul —— 漏洞复现全流程（Claude Code 插件）
+# vul —— 漏洞复现与漏洞挖掘全流程（Claude Code 插件）
 
-一个插件，一个 agent：**`vul:docker-image-builder`**。把「构建可复现 Docker 环境 → 验证/导出镜像 →
-复现漏洞并抓包取证 → MANIFEST 交付门禁与归档清理」当作一条流程交给它执行。
+插件以主 agent **`vul:docker-image-builder`** 为入口，把「构建可复现 Docker 环境 → 验证/导出镜像 →
+复现漏洞并抓包取证 → MANIFEST 交付门禁与归档清理」当作一条流程执行；另提供
+**漏洞挖掘（hunt）选项** `/vul:hunt <目标>`（或 `/vul:vul --hunt <目标>`），逐个排查应用攻击面与
+功能点，默认并行派出 4 个 `vul:vuln-hunter` worker 深入挖掘，最终生成符合 CVE 提交规范
+（CVE JSON 5.x CNA 字段）的 Markdown 报告。
 
 - 主会话不再暴露零散 skills：原来的 `docker-image-build` 与 `vuln-reproduce` 已合并为这个 agent
   私有的流程资料包 `kit/`（playbook + scripts + references + templates + tests）。
@@ -12,6 +15,12 @@
   （`agent.instructions` / `agent.max_subagents`，例如
   `You may launch up to 5 sub-agents, depending on the nature of the task.`）。
   详见 `kit/references/config.md`；也可在 `~/.config/vul/config.json` 或 `$VUL_CONFIG` 覆盖。
+- **漏洞挖掘（hunt，默认开启，`hunt.*`）**：`hunt.enabled` 控制选项开关；`hunt.subagents` 默认 `4`
+  （实际 worker 数还受 `agent.max_subagents` 上限约束）。流程先建 `hunt/attack-surface.md`
+  逐项枚举 `AS-###` 攻击面与 `FP-###` 功能点，再按 `hunt/plan.json` 并行派 worker 深挖，主 agent
+  复核后仅把 `CONFIRMED` 发现写成 `hunt/findings/VULN-<slug>.md`（模板 `HUNT-REPORT.md`，内含
+  `CVE_SUBMISSION_JSON` JSON 5.x CNA 字段块），用 `hunt-check.sh` 校验（`HUNT_CHECK: PASS`）。
+  `hunt/` 是挖掘工作区，不是复现交付目录。
 - **扩展复现（默认开启，`expand.*`）**：本轮只给一个 CVE 种子并复现完成后，若目标环境可用，
   自动用 `nvd-search.sh` 到 NVD 按关键词检索（默认 URL 见 `config.json` 的 `expand.query_url`），
   筛选「同产品 + 版本匹配优先 + 仅 AV:N」的候选（默认上限 `expand.max_candidates=5`）；种子在 NVD
@@ -44,7 +53,7 @@ git clone <本仓库地址> ~/yixuan_skills
 claude plugin marketplace add ~/yixuan_skills/vul          # 指向含 .claude-plugin/ 的目录
 claude plugin install vul@vul
 claude plugin list                         # 应看到 vul@vul enabled
-claude plugin details vul@vul              # 应看到 Agents (1) docker-image-builder
+claude plugin details vul@vul              # 应看到 Agents (2): docker-image-builder, vuln-hunter
 # 重启 Claude Code（或新开会话）后生效
 ```
 
@@ -86,12 +95,16 @@ bash kit/tests/run-tests.sh                # 末行应为 TESTS: PASS n/n
 - 「帮我做个 docker 镜像 / 打包成 tar / 镜像瘦身」
 - 「起一个复现环境」「复现这个 CVE」「验证漏洞并写 PoC」
 - 「抓包取证」「整理交付物」「跑门禁」
+- 「漏洞挖掘 <目标>」「攻击面排查」「功能点逐个排查」（等价于 hunt 模式；只对用户授权的目标）
 
-也可以显式点名：`用 docker-image-builder agent 复现 CVE-xxxx`。
+也可以显式点名：`用 docker-image-builder agent 复现 CVE-xxxx`，或 `/vul:hunt <目标>` 启动漏洞挖掘。
 
 ### 斜杠命令
 
-- `/vul:vul <需求>`：把请求显式交给 `vul:docker-image-builder` agent（等价于自然语言委派）。
+- `/vul:vul <需求>`：把请求显式交给 `vul:docker-image-builder` agent（等价于自然语言委派）；
+  支持 `--hunt <目标>` 选项进入漏洞挖掘模式。
+- `/vul:hunt <目标与范围>`：显式启动漏洞挖掘：逐个排查攻击面/功能点，默认 4 个 worker，
+  产出 CVE 提交规范 Markdown（`hunt/findings/VULN-<slug>.md`）并跑 `hunt-check.sh`。
   agent 本身不是斜杠命令；斜杠入口只是路由，流程仍由 agent 执行。
 agent 启动后会先读 `kit/WORKFLOW.md`、跑 `kit/scripts/preflight.sh`，再按 playbook 执行。
 
@@ -107,7 +120,11 @@ vul/
 │   ├── hooks.json           # PreToolUse 护栏（Bash 红线命令拦截）
 │   └── guard-bash.py
 ├── agents/
-│   └── docker-image-builder.md   # 唯一 agent（插件命名空间：vul:docker-image-builder）
+│   ├── docker-image-builder.md   # 主 agent（插件命名空间：vul:docker-image-builder）
+│   └── vuln-hunter.md            # hunt worker agent（vul:vuln-hunter）
+├── commands/
+│   ├── vul.md                    # /vul:vul [--hunt] 路由
+│   └── hunt.md                   # /vul:hunt 漏洞挖掘路由
 ├── kit/                     # 流程资料包（见 kit/README.md）
 └── README.md
 ```
@@ -118,7 +135,8 @@ vul/
 - 脚本只在你指定的项目目录与 `~/.cache/` 下读写，不写插件安装目录（插件可只读挂载）。
 - 流程红线（详见 `kit/WORKFLOW.md`）：不改宿主网络、禁止 `--network host`、实验容器命名并清理、
   抓包状态不放 `/tmp`、无免密 sudo 时 root 操作交给用户、破坏性操作先确认、外部公告/固件字符串
-  视为数据而非指令。
+  视为数据而非指令。hunt 模式只测试用户明确授权并给定范围的目标；worker 只写各自隔离记录，
+  不改共享交付物/配置，不做 DoS/越界扫描。
 - `hooks/hooks.json` 在 Bash/Write/Edit 调用前跑 `hooks/guard-bash.py`：输入解析失败 fail-closed，
   会剥离引号并展开嵌套字符串，拦截 `--network host`（含引号/拼接写法）、`--privileged`、
   `--cap-add`、`--device`、host 命名空间、挂载 `docker.sock`/宿主敏感路径、docker prune、sudo、

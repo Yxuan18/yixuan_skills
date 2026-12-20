@@ -1,7 +1,7 @@
 {
   "name": "vul",
-  "version": "1.2.0",
-  "description": "漏洞复现全流程插件：一个 agent 负责构建可复现 Docker 环境、抓包取证（nonce 绑定）、PoC 严格判读、MANIFEST 交付门禁与归档清理。",
+  "version": "1.3.0",
+  "description": "漏洞复现与漏洞挖掘全流程插件：主 agent 负责构建可复现 Docker 环境、抓包取证（nonce 绑定）、PoC 严格判读、MANIFEST 交付门禁与归档清理；并提供漏洞挖掘（hunt）选项，逐个排查攻击面与功能点、默认 4 个 worker 深挖、产出 CVE 提交规范 Markdown。",
   "author": {
     "name": "kali"
   },
@@ -9,6 +9,9 @@
   "keywords": [
     "vulnerability",
     "reproduce",
+    "hunt",
+    "attack-surface",
+    "cve",
     "docker",
     "pcap",
     "evidence",

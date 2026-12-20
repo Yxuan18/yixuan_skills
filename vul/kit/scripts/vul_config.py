@@ -48,6 +48,10 @@ DEFAULTS = {
     "capture": {
         "default_max_secs": 300,
     },
+    "hunt": {
+        "enabled": True,
+        "subagents": 4,
+    },
     "expand": {
         "enabled": True,
         "query_url": (
@@ -240,6 +244,20 @@ def load_config():
     except (TypeError, ValueError):
         cap["default_max_secs"] = 300
     cfg["capture"] = cap
+
+    raw_hunt = cfg.get("hunt")
+    if isinstance(raw_hunt, bool):
+        hunt = {"enabled": raw_hunt}
+    elif isinstance(raw_hunt, dict):
+        hunt = dict(raw_hunt)
+    else:
+        raise SystemExit("✗ config: hunt 必须是对象或布尔值")
+    hd = DEFAULTS["hunt"]
+    hunt["enabled"] = (
+        _as_bool(hunt.get("enabled"), False) if "enabled" in hunt else hd["enabled"]
+    )
+    hunt["subagents"] = _as_int(hunt.get("subagents"), hd["subagents"], 1, 16)
+    cfg["hunt"] = hunt
 
     raw_exp = cfg.get("expand")
     if isinstance(raw_exp, bool):

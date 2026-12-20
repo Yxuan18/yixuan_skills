@@ -5,7 +5,8 @@
 # 覆盖：delivery-check 9 项门禁的正反例、repro-verify 严格判读/nonce 绑定/证据校验、
 #       capture-pcap 参数/0 帧 fail-closed/本地 lo 抓包/归档、clean-delivery、status、
 #       config、hooks guard、docker 脚本参数与 mock、pcapng 解析、--help 约定、
-#       nvd-search 扩展检索（fixture 离线：筛选/优先级/上限/降级/幂等/文档）。
+#       nvd-search 扩展检索（fixture 离线：筛选/优先级/上限/降级/幂等/文档）、
+#       hunt 报告 CVE 提交规范校验（hunt-check）。
 # 末行：TESTS: PASS n/n 或 TESTS: FAIL
 set -uo pipefail
 export PYTHONDONTWRITEBYTECODE=1
@@ -190,7 +191,7 @@ CVE="CVE-2026-900001"
 LOW="cve-2026-900001"
 
 echo "== 1. 脚本 --help / bash -n / 用法约定 =="
-for s in preflight delivery-check repro-verify capture-pcap verify-image export-image run-app analyze-image clean-delivery status config nvd-search; do
+for s in preflight delivery-check repro-verify capture-pcap verify-image export-image run-app analyze-image clean-delivery status config nvd-search hunt-check; do
   run "$S/$s.sh" --help
   assert_rc "$s.sh --help 退出 0" 0
 done
@@ -204,6 +205,7 @@ done
 for py in "$S"/vul_common.py "$S"/vul_config.py "$S"/vulctl.py \
           "$S"/nvd_cache.py "$S"/nvd_http.py "$S"/nvd_parse.py \
           "$S"/nvd_policy.py "$S"/nvd_output.py "$S"/nvd_search.py \
+          "$S"/hunt_report_check.py \
           "$SELF_DIR"/test_core.py "$S"/../templates/poc-template.py "$PLUGIN_ROOT/hooks/guard-bash.py"; do
   if python3 -c 'import sys; compile(open(sys.argv[1]).read(), sys.argv[1], "exec")' "$py" 2>/dev/null; then
     PASS=$((PASS+1)); echo "  [ok]   python 语法 $(basename "$py")"
@@ -250,6 +252,22 @@ run "$S/config.sh" get expand.enabled
 assert_out "expand.enabled 默认开启" "True"
 run "$S/config.sh" get expand.max_candidates
 assert_out "expand.max_candidates 默认 5" "5"
+run "$S/config.sh" get hunt.enabled
+assert_out "hunt.enabled 默认开启" "True"
+run "$S/config.sh" get hunt.subagents
+assert_out "hunt.subagents 默认 4" "4"
+cat > "$T/cfg_hunt.json" <<'JSON'
+{"hunt":{"enabled":false,"subagents":2}}
+JSON
+run env VUL_CONFIG="$T/cfg_hunt.json" "$S/config.sh" get hunt.enabled
+assert_out "自定义 hunt.enabled=false" "False"
+run env VUL_CONFIG="$T/cfg_hunt.json" "$S/config.sh" get hunt.subagents
+assert_out "自定义 hunt.subagents=2" "2"
+cat > "$T/cfg_hunt_false.json" <<'JSON'
+{"hunt":false}
+JSON
+run env VUL_CONFIG="$T/cfg_hunt_false.json" "$S/config.sh" get hunt.enabled
+assert_out "hunt 布尔简写 false 等价 disabled" "False"
 if python3 - "$PLUGIN_ROOT/config.json" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1], encoding="utf-8"))
@@ -1954,6 +1972,77 @@ run bash -c 'cd "$1" && sha256sum -c SHA256SUMS >/dev/null' _ "$T/b_cap/evidence
 assert_rc "batch 抓包合并后 SHA256SUMS 自验通过" 0
 run "$S/delivery-check.sh" "$T/b_cap"
 assert_rc "batch 抓包合并后门禁 PASS" 0
+
+echo "== 13. hunt 报告 CVE 提交规范校验 =="
+cat > "$T/gen_hunt_report.py" <<'PY'
+from pathlib import Path
+import sys
+
+template = Path(sys.argv[1]).read_text(encoding="utf-8")
+out = Path(sys.argv[2])
+mode = sys.argv[3] if len(sys.argv) > 3 else "valid"
+repl = {
+    "__TBD_SHORT_TITLE__": "command injection",
+    "__TBD_PRODUCT__": "ExampleProduct",
+    "__TBD_VERSION__": "1.0",
+    "__TBD_REPORT_ID__": out.stem,
+    "__TBD_TITLE__": "ExampleProduct 1.0 unauthenticated OS command injection",
+    "__TBD_DESCRIPTION__": "ExampleProduct 1.0 exposes a diagnostic endpoint that passes host to a shell.",
+    "__TBD_VENDOR__": "Example Vendor",
+    "__TBD_PLATFORM__": "Linux x86_64 container",
+    "__TBD_CWE_ID__": "CWE-78",
+    "__TBD_CWE_NAME__": "Improper Neutralization of Special Elements used in an OS Command ('OS Command Injection')",
+    "__TBD_VECTOR__": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+    "__TBD_SEVERITY__": "CRITICAL",
+    "__TBD_AV__": "NETWORK", "__TBD_AC__": "LOW", "__TBD_PR__": "NONE",
+    "__TBD_UI__": "NONE", "__TBD_SCOPE__": "UNCHANGED",
+    "__TBD_C__": "HIGH", "__TBD_I__": "HIGH", "__TBD_A__": "HIGH",
+    "__TBD_PUBLIC_REPORT_URL__": "https://example.com/report.md",
+    "__TBD_REPORT_FILENAME__": out.name,
+    "__TBD_FINDER_HANDLE__": "researcher",
+    "__TBD_DISCOVERY_TIME__": "2026-01-01T00:00:00Z",
+    "__TBD_ADDITIONAL_INFORMATION__": "The report id is a naming anchor only, not an assigned CVE ID.",
+    "__TBD_TECHNICAL_DETAILS__": "The ping endpoint passes the host parameter to a shell command.",
+    "__TBD_VERIFICATION_EVIDENCE__": "Control request returned 400; payload returned command output; repeated twice.",
+    "__TBD_IMPACT__": "An unauthenticated attacker can execute arbitrary commands as root.",
+    "__TBD_REMEDIATION__": "Validate input and avoid shell invocation.",
+    "__TBD_DISCLOSURE__": "Testing was limited to the authorized lab container; no external hosts were scanned.",
+    "__TBD_ATTACK_SURFACE_TRACE__": "AS-001, FP-001; verified with curl commands captured in worker notes.",
+}
+text = template
+for k, v in repl.items():
+    text = text.replace(k, v)
+text = text.replace('"baseScore": 0.0', '"baseScore": 9.8')
+if mode == "bad_score":
+    text = text.replace('"baseScore": 9.8', '"baseScore": 8.0')
+elif mode == "bad_placeholder":
+    text = text.replace("ExampleProduct 1.0 unauthenticated", "__TBD_TITLE__ unauthenticated")
+elif mode == "forbidden":
+    text = text.replace("Example Vendor", "topsec")
+out.write_text(text, encoding="utf-8")
+PY
+python3 "$T/gen_hunt_report.py" "$KIT_DIR/templates/HUNT-REPORT.md" "$T/VULN-hunt-fixture.md" valid
+run "$S/hunt-check.sh" "$T/VULN-hunt-fixture.md"
+assert_rc "hunt-check 合法 CVE 报告 → 0" 0
+assert_out "hunt-check 合法报告哨兵" "HUNT_CHECK: PASS 1/1"
+python3 "$T/gen_hunt_report.py" "$KIT_DIR/templates/HUNT-REPORT.md" "$T/VULN-hunt-bad-score.md" bad_score
+run "$S/hunt-check.sh" "$T/VULN-hunt-bad-score.md"
+assert_rc "hunt-check CVSS 分数不一致 → 1" 1
+assert_out "hunt-check 指出 CVSS 分数错误" "cvssV3_1.baseScore"
+python3 "$T/gen_hunt_report.py" "$KIT_DIR/templates/HUNT-REPORT.md" "$T/VULN-hunt-placeholder.md" bad_placeholder
+run "$S/hunt-check.sh" "$T/VULN-hunt-placeholder.md"
+assert_rc "hunt-check 未替换占位符 → 1" 1
+assert_out "hunt-check 指出占位符" "placeholder"
+python3 "$T/gen_hunt_report.py" "$KIT_DIR/templates/HUNT-REPORT.md" "$T/VULN-hunt-forbidden.md" forbidden
+run "$S/hunt-check.sh" "$T/VULN-hunt-forbidden.md"
+assert_rc "hunt-check forbidden_literals → 1" 1
+assert_out "hunt-check 指出 forbidden literal" "forbidden literal"
+run "$S/hunt-check.sh" "$KIT_DIR/templates/HUNT-REPORT.md"
+assert_rc "hunt-check 模板本身（占位符）→ 1" 1
+assert_out "hunt-check 模板失败哨兵" "HUNT_CHECK: FAIL"
+run "$S/hunt-check.sh" "$T/hunt-missing.md"
+assert_rc "hunt-check 不存在文件 → 1" 1
+assert_out "hunt-check 不存在文件哨兵" "HUNT_CHECK: FAIL"
 
 echo
 TOTAL=$((PASS + FAIL))
