@@ -11,6 +11,8 @@
 | **pcap-generator** | 生成 PCAP 文件用于 Suricata 规则测试 | `生成PCAP`、`simulate HTTP traffic` |
 | **mail-qq** | 通过 QQ 邮箱 SMTP 发送邮件，支持 HTML/附件/抄送 | `发送邮件`、`发邮件通知` |
 | **cnnvd-format** | 将 CNNVD 新格式 XML 转换为旧格式（标签重命名 + 结构归一），可选择性删除 `<PAV>` 节点 | `CNNVD 转换`、`去除 CNNVD PAV` |
+| **mitre-cve-request** | 生成、校验并提交符合 CVE 规范的记录请求 | `CVE 提交`、`MITRE CVE request` |
+| **vul** | 插件：单 CVE 复现、NVD/CVE.org 扩展检索、漏洞挖掘与门禁 | `/vul:vul`、`/vul:hunt` |
 
 ---
 

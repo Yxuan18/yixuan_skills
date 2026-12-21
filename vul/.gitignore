@@ -14,3 +14,6 @@ __pycache__/
 dist/
 *.tar
 *.tar.gz
+
+# Native Rust build cache (prebuilt binaries live in vul/bin/)
+native/target/

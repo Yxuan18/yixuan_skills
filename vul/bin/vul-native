@@ -1,0 +1,20 @@
+#!/bin/sh
+# Platform launcher for the prebuilt vul-native binaries bundled with the plugin.
+set -eu
+DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+platform="$(uname -s)-$(uname -m)"
+case "$platform" in
+  Darwin-arm64) TARGETS="aarch64-apple-darwin" ;;
+  Darwin-x86_64) TARGETS="x86_64-apple-darwin" ;;
+  Linux-x86_64) TARGETS="x86_64-unknown-linux-musl x86_64-unknown-linux-gnu" ;;
+  Linux-aarch64) TARGETS="aarch64-unknown-linux-musl aarch64-unknown-linux-gnu" ;;
+  *) TARGETS="" ;;
+esac
+for TARGET in $TARGETS; do
+  BIN="$DIR/vul-native-$TARGET"
+  if [ -x "$BIN" ]; then
+    exec "$BIN" "$@"
+  fi
+done
+echo "vul-native: no prebuilt binary for $platform; build with cargo in vul/native" >&2
+exit 127

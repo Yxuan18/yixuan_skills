@@ -21,15 +21,25 @@ fi
 cmd="${1:-show}"
 shift || true
 
-require_cmd python3 || exit "$EX_ENV"
+NATIVE=$(vul_native_bin || true)
+if [ -z "$NATIVE" ]; then
+  require_cmd python3 || exit "$EX_ENV"
+fi
 
 case "$cmd" in
-  show)      python3 "$SELF_DIR/vul_config.py" dump ;;
+  show)
+    if [ -n "$NATIVE" ]; then "$NATIVE" config dump; else python3 "$SELF_DIR/vul_config.py" dump; fi ;;
   get)
     [ $# -eq 1 ] || { err "用法: config.sh get <key>"; exit "$EX_USAGE"; }
-    python3 "$SELF_DIR/vul_config.py" get "$1" || exit "$EX_FAIL"
+    if [ -n "$NATIVE" ]; then
+      "$NATIVE" config get "$1" || exit "$EX_FAIL"
+    else
+      python3 "$SELF_DIR/vul_config.py" get "$1" || exit "$EX_FAIL"
+    fi
     ;;
-  forbidden) python3 "$SELF_DIR/vul_config.py" forbidden || exit "$EX_FAIL" ;;
-  paths)     python3 "$SELF_DIR/vul_config.py" paths || exit "$EX_FAIL" ;;
+  forbidden)
+    if [ -n "$NATIVE" ]; then "$NATIVE" config forbidden || exit "$EX_FAIL"; else python3 "$SELF_DIR/vul_config.py" forbidden || exit "$EX_FAIL"; fi ;;
+  paths)
+    if [ -n "$NATIVE" ]; then "$NATIVE" config paths || exit "$EX_FAIL"; else python3 "$SELF_DIR/vul_config.py" paths || exit "$EX_FAIL"; fi ;;
   *) err "未知动作: ${cmd}（show|get|forbidden|paths）"; exit "$EX_USAGE" ;;
 esac

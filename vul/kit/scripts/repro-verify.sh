@@ -26,8 +26,25 @@
 # --json 模式只输出一个 JSON 对象（verdict 等字段），不追加哨兵行。
 set -uo pipefail
 SELF_DIR=$(cd "$(dirname "$0")" && pwd)
-if ! command -v python3 >/dev/null 2>&1; then
+
+usage() {
+  awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"
+}
+
+for arg in "$@"; do
+  case "$arg" in
+    --help|-h) usage; exit 0 ;;
+    -*) break ;;
+  esac
+done
+
+# shellcheck source=lib.sh
+. "$SELF_DIR/lib.sh"
+if ! have_cmd python3; then
   printf '%s\n' "✗ 缺少依赖命令: python3（先跑 scripts/preflight.sh 看环境）" >&2
   exit 3
+fi
+if NATIVE=$(vul_native_bin); then
+  exec "$NATIVE" repro-verify "$@"
 fi
 exec python3 "$SELF_DIR/vulctl.py" repro-verify "$@"

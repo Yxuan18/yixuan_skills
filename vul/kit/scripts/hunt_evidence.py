@@ -19,6 +19,8 @@ import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
+import vul_common
+
 # Patterns are intentionally conservative: false positives are preferable to
 # leaking a credential into a CVE submission or worker transcript.
 REDACTIONS: list[tuple[re.Pattern[str], str]] = [
@@ -104,11 +106,7 @@ def find_secret_matches(text: str) -> list[str]:
 
 
 def _sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(65536), b""):
-            h.update(chunk)
-    return h.hexdigest()
+    return vul_common.sha256_file(str(path))
 
 
 def _safe_child(directory: Path, name: str) -> Path:

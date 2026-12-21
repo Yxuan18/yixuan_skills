@@ -777,9 +777,15 @@ except subprocess.TimeoutExpired:
         check("repro-verify --json PASS with spawn wrapper",
               r.returncode == 0 and '"verdict": "PASS"' in r.stdout,
               f"rc={r.returncode} out={r.stdout} err={r.stderr}")
-        check("repro-verify uses exactly one engine Python + one PoC Python",
-              len(helper_calls) == 1 and len(poc_calls) == 1 and
-              len(calls) == 2, str(calls))
+        # Native engine: zero engine Python + one PoC Python. Python fallback
+        # (VUL_FORCE_PYTHON=1 / unsupported platform): one engine + one PoC.
+        native_ok = len(helper_calls) == 0 and len(poc_calls) == 1 and \
+            len(calls) == 1
+        python_ok = len(helper_calls) == 1 and len(poc_calls) == 1 and \
+            len(calls) == 2
+        check("repro-verify uses <=1 engine Python + exactly one PoC Python",
+              native_ok or python_ok, str(calls))
+        native_mode = native_ok
         # --update-manifest auto updates README status without extra spawns
         r2 = subprocess.run(
             ["bash", os.path.join(SCRIPTS, "repro-verify.sh"), poc, "--cve",
@@ -790,8 +796,28 @@ except subprocess.TimeoutExpired:
               "<!-- STATUS:BEGIN -->" in open(
                   os.path.join(proj, "README.md")).read(), r2.stderr)
         calls2 = [ln for ln in open(log).read().splitlines() if ln.strip()]
+        delta = calls2[len(calls):]
+        expect_delta = 1 if native_mode else 2
         check("update-manifest adds no helper Python spawns",
-              len(calls2) == 4, str(calls2))
+              len(calls2) == len(calls) + expect_delta and
+              len([c for c in delta if "repro-verify" in c]) ==
+              (0 if native_mode else 1), str(calls2))
+        # Explicit Python fallback must remain functional and spawn exactly
+        # one engine Python + one PoC Python (VUL_FORCE_PYTHON=1).
+        env_py = dict(env)
+        env_py["VUL_FORCE_PYTHON"] = "1"
+        r3 = subprocess.run(
+            ["bash", os.path.join(SCRIPTS, "repro-verify.sh"), poc, "--cve",
+             "CVE-2026-500001", "--project", proj, "--json"],
+            env=env_py, capture_output=True, text=True)
+        calls3 = [ln for ln in open(log).read().splitlines() if ln.strip()]
+        delta3 = calls3[len(calls2):]
+        check("VUL_FORCE_PYTHON fallback PASS + one engine + one PoC",
+              r3.returncode == 0 and '"verdict": "PASS"' in r3.stdout and
+              len([c for c in delta3 if "repro-verify" in c]) == 1 and
+              len([c for c in delta3 if c.endswith(poc)]) == 1 and
+              len(delta3) == 2,
+              f"rc={r3.returncode} delta={delta3}")
 
 
 def test_concurrency_and_kill_fault():

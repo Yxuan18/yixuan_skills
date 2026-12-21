@@ -13,15 +13,20 @@ yixuan_skills/
 ├── daily-cve-report/     # CVE 每日安全报告工具
 │   ├── SKILL.md
 │   ├── .env.example
+│   ├── tests/
 │   └── scripts/
 │       ├── fetch_cves.py
+│       ├── cveorg_fetch.py
+│       ├── cve_source.py
 │       ├── format_report.py
 │       ├── main.py
 │       └── requirements.txt
-├── cve-http-filter/      # CVE 远程 HTTP 漏洞筛选工具
-│   └── SKILL.md
+├── cve-http-filter/      # CVE AV:N 远程漏洞筛选与推送工具
 ├── pcap-generator/       # PCAP 文件生成工具
-│   └── SKILL.md
+├── mail-qq/              # QQ 邮箱 SMTP 发送工具
+├── cnnvd_format/         # CNNVD XML 格式转换工具
+├── mitre-cve-request/    # CVE 记录生成、校验与提交工具
+├── vul/                  # Claude Code 漏洞挖掘/复现插件
 ├── README.md
 ├── CLAUDE.md
 └── .gitignore
@@ -83,6 +88,13 @@ python3 main.py
 ### pcap-generator
 
 生成 PCAP 文件用于 Suricata 规则测试。
+
+### 其他 skill
+
+- `mail-qq/` — 通过 QQ 邮箱 SMTP 发送邮件（HTML/plain、抄送、附件）。
+- `cnnvd_format/` — CNNVD 新格式 XML 转旧格式，可选流式删除 `<PAV>` 节点。
+- `mitre-cve-request/` — CVE 记录生成、lint 与提交辅助；测试在 `mitre-cve-request/tests/`。
+- `vul/` — Claude Code 插件：漏洞复现、NVD/CVE.org 扩展检索、hunt 模式与交付门禁；测试在 `vul/kit/tests/`。
 
 ## 开发规范
 

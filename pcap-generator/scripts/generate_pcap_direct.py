@@ -137,6 +137,10 @@ def generate_pcap(
     return str(output_path)
 
 
+def _normalize_crlf(text: str) -> str:
+    return text.replace("\r\n", "\n").replace("\n", "\r\n")
+
+
 def parse_http_content(content: str) -> tuple:
     """
     解析 HTTP 内容，分离 headers 和 body。
@@ -148,28 +152,28 @@ def parse_http_content(content: str) -> tuple:
         (headers, body) 元组
     """
     header, sep, body = content.partition("\r\n\r\n")
-    if body:
+    if sep:
         return header, body
 
     header, sep, body = content.partition("\n\n")
-    if body:
-        return header.replace("\n", "\r\n"), body.replace("\n", "\r\n")
+    if sep:
+        return _normalize_crlf(header), _normalize_crlf(body)
 
-    return content.replace("\n", "\r\n"), ""
+    return _normalize_crlf(content), ""
 
 
 def fix_content_length(request_str: str) -> str:
     """修复 HTTP 请求的 Content-Length"""
     header, body = parse_http_content(request_str)
+    body_bytes = len(body.encode("utf-8"))
     cl_match = re.search(r"Content-Length:\s*(\d+)", header, re.IGNORECASE)
 
     if cl_match:
         expected = int(cl_match.group(1))
-        actual = len(body)
-        if expected != actual:
-            header = re.sub(r"Content-Length:\s*\d+", f"Content-Length: {actual}", header, flags=re.IGNORECASE)
+        if expected != body_bytes:
+            header = re.sub(r"Content-Length:\s*\d+", f"Content-Length: {body_bytes}", header, flags=re.IGNORECASE)
     elif not header.startswith("GET") and not header.startswith("HEAD"):
-        header += f"\r\nContent-Length: {len(body)}"
+        header += f"\r\nContent-Length: {body_bytes}"
 
     return header + "\r\n\r\n" + body
 
@@ -177,15 +181,15 @@ def fix_content_length(request_str: str) -> str:
 def fix_response_length(response_str: str) -> str:
     """修复 HTTP 响应的 Content-Length"""
     header, body = parse_http_content(response_str)
+    body_bytes = len(body.encode("utf-8"))
     cl_match = re.search(r"Content-Length:\s*(\d+)", header, re.IGNORECASE)
 
     if cl_match:
         expected = int(cl_match.group(1))
-        actual = len(body)
-        if expected != actual:
-            header = re.sub(r"Content-Length:\s*\d+", f"Content-Length: {actual}", header, flags=re.IGNORECASE)
+        if expected != body_bytes:
+            header = re.sub(r"Content-Length:\s*\d+", f"Content-Length: {body_bytes}", header, flags=re.IGNORECASE)
     else:
-        header += f"\r\nContent-Length: {len(body)}"
+        header += f"\r\nContent-Length: {body_bytes}"
 
     return header + "\r\n\r\n" + body
 
@@ -213,7 +217,7 @@ def generate_from_template(
         生成的 PCAP 文件路径
     """
     request = f"{request_type} {path} HTTP/1.1\r\nHost: example.com\r\n\r\n"
-    body_len = len(body)
+    body_len = len(body.encode("utf-8"))
     response = f"HTTP/1.1 {response_status}\r\nContent-Type: text/html\r\nContent-Length: {body_len}\r\nConnection: close\r\n\r\n{body}"
 
     return generate_pcap(request, response, output_name, output_dir)

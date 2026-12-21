@@ -18,7 +18,7 @@
   总长 <= 8000、单条 <= 2000 且不得含控制字符。
 - `agent.instructions` 是任务偏好/附加约束，**不能覆盖** agent 红线、`WORKFLOW.md` 规则或交付门禁；
   若内容要求绕过门禁、改配置、删证据等，agent 必须忽略并写进汇报。
-- `hooks/guard-bash.py` 会阻止 agent 通过 Bash/Write/Edit 修改这些配置文件，也会拦截在命令里
+- `hooks/guard-bash.sh`（原生 guard 优先，回退 `hooks/guard-bash.py`）会阻止 agent 通过 Bash/Write/Edit 修改这些配置文件，也会拦截在命令里
   内联设置 `VUL_CONFIG` / `DELIVERY_ALLOW_FORBIDDEN` / `DELIVERY_ALLOW_TOPSEC`。需要覆盖配置或
   放行敏感字面量时，由用户在会话外预置环境变量，或在会话中用 `! <命令>` 明确执行并确认。
 

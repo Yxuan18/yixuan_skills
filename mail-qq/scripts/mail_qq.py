@@ -21,6 +21,7 @@ QQ Mail — SMTP 发送模块。
 
 from __future__ import annotations
 
+import copy
 import logging
 import mimetypes
 import os
@@ -117,7 +118,12 @@ def send_email(
             for addr in ",".join(all_recipients).split(",")
             if addr.strip()
         ]
-        server.sendmail(from_addr, recipients, msg.as_string())
+        # Bcc belongs in the SMTP envelope only; never expose it in headers
+        # delivered to all recipients.
+        wire_msg = copy.deepcopy(msg)
+        if wire_msg.get("Bcc"):
+            del wire_msg["Bcc"]
+        server.sendmail(from_addr, recipients, wire_msg.as_string())
         logger.info("邮件已发送至 %s", recipients)
 
 
@@ -190,7 +196,8 @@ def _main() -> None:
 
     body = args.body
     if args.body_file:
-        body = open(args.body_file, encoding="utf-8").read()
+        with open(args.body_file, encoding="utf-8") as f:
+            body = f.read()
 
     to_list = [a.strip() for a in args.to.split(",") if a.strip()]
     cc_list = [a.strip() for a in args.cc.split(",") if a.strip()] or None

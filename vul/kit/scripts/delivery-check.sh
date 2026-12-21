@@ -17,7 +17,7 @@ set -uo pipefail
 SELF_DIR=$(cd "$(dirname "$0")" && pwd)
 
 usage() {
-  sed -n '2,/^[^#]/{/^#/p}' "$0" | sed 's/^# \{0,1\}//'
+  awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"
 }
 
 for arg in "$@"; do
@@ -26,6 +26,12 @@ for arg in "$@"; do
     -*) break ;;
   esac
 done
+
+. "$SELF_DIR/lib.sh"
+NATIVE=$(vul_native_bin || true)
+if [ -n "$NATIVE" ]; then
+  exec "$NATIVE" gate "$@"
+fi
 
 if ! command -v python3 >/dev/null 2>&1; then
   echo "✗ 需要 python3（>= 3.8）" >&2

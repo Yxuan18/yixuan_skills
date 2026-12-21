@@ -10,7 +10,7 @@ set -uo pipefail
 SELF_DIR=$(cd "$(dirname "$0")" && pwd)
 
 usage() {
-  sed -n '2,/^[^#]/{/^#/p}' "$0" | sed 's/^# \{0,1\}//'
+  awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"
 }
 
 for arg in "$@"; do
@@ -19,11 +19,15 @@ for arg in "$@"; do
   esac
 done
 
+export VUL_BASH_VERSION="${BASH_VERSION:-}"
+. "$SELF_DIR/lib.sh"
+NATIVE=$(vul_native_bin || true)
+if [ -n "$NATIVE" ]; then
+  exec "$NATIVE" preflight "$@"
+fi
 if ! command -v python3 >/dev/null 2>&1; then
   echo "  [FAIL]  python3          未安装"
   echo "PREFLIGHT: FAIL (profile=repro fails=1 warnings=0)"
   exit 1
 fi
-
-export VUL_BASH_VERSION="${BASH_VERSION:-}"
 exec python3 "$SELF_DIR/vulctl.py" preflight "$@"

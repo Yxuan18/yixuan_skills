@@ -37,6 +37,10 @@ from typing import Optional
 
 def split_tag(tag: str) -> tuple[str, str]:
     """返回 XML 标签的命名空间和本地名称。"""
+    if not isinstance(tag, str):
+        # ElementTree uses callable tags for comments/PIs when
+        # insert_comments=True; they are not element names.
+        return "", ""
     if tag.startswith("{") and "}" in tag:
         namespace, name = tag[1:].split("}", 1)
         return namespace, name

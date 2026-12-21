@@ -195,7 +195,14 @@ for s in preflight delivery-check repro-verify capture-pcap verify-image export-
   run "$S/$s.sh" --help
   assert_rc "$s.sh --help 退出 0" 0
 done
-for f in "$S"/*.sh "$KIT_DIR/tests/run-tests.sh" "$PLUGIN_ROOT/hooks/guard-bash.py"; do
+for s in preflight delivery-check repro-verify clean-delivery status config; do
+  OUT=$("$S/$s.sh" --help 2>&1)
+  case "$OUT" in
+    usage:*) PASS=$((PASS+1)); echo "  [ok]   $s.sh --help 输出 usage" ;;
+    *) FAIL=$((FAIL+1)); echo "  [FAIL] $s.sh --help 输出为空/异常: $OUT" ;;
+  esac
+done
+for f in "$S"/*.sh "$KIT_DIR/tests/run-tests.sh" "$PLUGIN_ROOT/hooks/guard-bash.sh" "$PLUGIN_ROOT/hooks/guard-bash.py"; do
   if bash -n "$f" 2>/dev/null || python3 -c 'import sys; compile(open(sys.argv[1]).read(), sys.argv[1], "exec")' "$f" 2>/dev/null; then
     PASS=$((PASS+1)); echo "  [ok]   语法检查 $(basename "$f")"
   else
@@ -785,9 +792,9 @@ else
 fi
 
 echo "== 8. hooks guard（Bash 红线拦截） =="
-guard() { OUT=$(printf '%s' "$1" | python3 "$PLUGIN_ROOT/hooks/guard-bash.py" 2>&1); RC=$?; }
-guard_cmd() { OUT=$(python3 -c 'import json,sys; print(json.dumps({"tool_name":"Bash","tool_input":{"command":sys.argv[1]}}))' "$1" | python3 "$PLUGIN_ROOT/hooks/guard-bash.py" 2>&1); RC=$?; }
-guard_write() { OUT=$(python3 -c 'import json,sys; print(json.dumps({"tool_name":sys.argv[1],"tool_input":{"file_path":sys.argv[2]}}))' "$1" "$2" | python3 "$PLUGIN_ROOT/hooks/guard-bash.py" 2>&1); RC=$?; }
+guard() { OUT=$(printf '%s' "$1" | "$PLUGIN_ROOT/hooks/guard-bash.sh" 2>&1); RC=$?; }
+guard_cmd() { OUT=$(python3 -c 'import json,sys; print(json.dumps({"tool_name":"Bash","tool_input":{"command":sys.argv[1]}}))' "$1" | "$PLUGIN_ROOT/hooks/guard-bash.sh" 2>&1); RC=$?; }
+guard_write() { OUT=$(python3 -c 'import json,sys; print(json.dumps({"tool_name":sys.argv[1],"tool_input":{"file_path":sys.argv[2]}}))' "$1" "$2" | "$PLUGIN_ROOT/hooks/guard-bash.sh" 2>&1); RC=$?; }
 guard '{"tool_name":"Bash","tool_input":{"command":"docker run --network host -it img"}}'
 assert_rc "--network host → 拦截(2)" 2
 guard '{"tool_name":"Bash","tool_input":{"command":"docker system prune -af"}}'
@@ -842,9 +849,9 @@ guard_cmd 'VUL_CONFIG=/tmp/x delivery-check.sh proj'
 assert_rc "内联 VUL_CONFIG → 拦截(2)" 2
 guard_cmd 'env DELIVERY_ALLOW_FORBIDDEN=1 scripts/delivery-check.sh proj'
 assert_rc "内联 DELIVERY_ALLOW_FORBIDDEN → 拦截(2)" 2
-OUT=$(printf 'not-json' | python3 "$PLUGIN_ROOT/hooks/guard-bash.py" 2>&1); RC=$?
+OUT=$(printf 'not-json' | "$PLUGIN_ROOT/hooks/guard-bash.sh" 2>&1); RC=$?
 assert_rc "hook 输入非法 JSON → 拦截(2)" 2
-OUT=$(printf '' | python3 "$PLUGIN_ROOT/hooks/guard-bash.py" 2>&1); RC=$?
+OUT=$(printf '' | "$PLUGIN_ROOT/hooks/guard-bash.sh" 2>&1); RC=$?
 assert_rc "hook 输入为空 → 拦截(2)" 2
 guard '{"tool_name":"Read","tool_input":{"file_path":"/tmp/x"}}'
 assert_rc "非 Bash/Write 工具 → 放行(0)" 0
@@ -854,6 +861,33 @@ guard_write Edit "$PLUGIN_ROOT/config.json"
 assert_rc "Edit 插件配置 → 拦截(2)" 2
 guard_write Write "$T/not-config.txt"
 assert_rc "Write 普通文件 → 放行(0)" 0
+
+# guard-bash.sh launcher: native first, Python fallback (VUL_FORCE_PYTHON=1).
+# Newlines outside quotes are command separators; shlex used to drop them and
+# let `docker ps\ndocker run --network host img` bypass the guard.
+guard_launcher() {
+  local pyflag="$1" payload="$2"
+  if [ "$pyflag" = "python" ]; then
+    OUT=$(printf '%s' "$payload" | VUL_FORCE_PYTHON=1 "$PLUGIN_ROOT/hooks/guard-bash.sh" 2>&1); RC=$?
+  else
+    OUT=$(printf '%s' "$payload" | "$PLUGIN_ROOT/hooks/guard-bash.sh" 2>&1); RC=$?
+  fi
+}
+for _mode in native python; do
+  guard_launcher "$_mode" '{"tool_name":"Bash","tool_input":{"command":"docker ps\ndocker run --network host img"}}'
+  assert_rc "guard-bash.sh($_mode) 换行后危险命令 → 拦截(2)" 2
+  guard_launcher "$_mode" '{"tool_name":"Bash","tool_input":{"command":"echo ok\nsudo reboot"}}'
+  assert_rc "guard-bash.sh($_mode) 换行后 sudo → 拦截(2)" 2
+  guard_launcher "$_mode" '{"tool_name":"Bash","tool_input":{"command":"echo ok\ncat ~/.config/vul/config.json"}}'
+  assert_rc "guard-bash.sh($_mode) 换行后只读配置 → 放行(0)" 0
+  guard_launcher "$_mode" "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"echo 'line1\nline2'\"}}"
+  assert_rc "guard-bash.sh($_mode) 引号内换行不当分隔符 → 放行(0)" 0
+done
+if grep -q 'guard-bash.sh' "$PLUGIN_ROOT/hooks/hooks.json"; then
+  PASS=$((PASS+1)); echo "  [ok]   hooks.json 指向 guard-bash.sh 启动器"
+else
+  FAIL=$((FAIL+1)); echo "  [FAIL] hooks.json 未指向 guard-bash.sh 启动器"
+fi
 
 echo "== 9. docker 脚本（mock / 用法） =="
 MOCKBIN="$T/mockbin"; mkdir -p "$MOCKBIN"
@@ -2507,7 +2541,7 @@ JSON
 echo "print('app')" > "$HG/src/app.py"
 echo "outside" > "$T/hunt_outside.txt"
 guard_scope() {
-  OUT=$(python3 -c 'import json,sys; print(json.dumps({"cwd":sys.argv[1],"tool_name":sys.argv[2],"tool_input":json.loads(sys.argv[3])}))' "$1" "$2" "$3" | python3 "$PLUGIN_ROOT/hooks/guard-bash.py" 2>&1)
+  OUT=$(python3 -c 'import json,sys; print(json.dumps({"cwd":sys.argv[1],"tool_name":sys.argv[2],"tool_input":json.loads(sys.argv[3])}))' "$1" "$2" "$3" | "$PLUGIN_ROOT/hooks/guard-bash.sh" 2>&1)
   RC=$?
 }
 guard_scope "$HG" Write "{\"file_path\":\"$HG/hunt/agents/worker-1.md\"}"

@@ -5,6 +5,7 @@ Used by shell scripts (via lib.sh) and by embedded Python blocks so that ID
 matching, PCAP parsing and SHA256SUMS parsing do not drift between scripts.
 """
 import hashlib
+import json
 import os
 import re
 import secrets
@@ -24,6 +25,9 @@ ID_RE_ANCHORED = re.compile(r"^" + ID_PATTERN + r"$", re.I)
 
 
 def sha256_file(path):
+    # In-process callers keep Python's OpenSSL SHA-256: spawning the native
+    # binary adds process startup and measured slower at every file size.
+    # The native CLI serves shell scripts that otherwise pay Python startup.
     h = hashlib.sha256()
     with open(path, "rb") as f:
         for chunk in iter(lambda: f.read(1 << 20), b""):

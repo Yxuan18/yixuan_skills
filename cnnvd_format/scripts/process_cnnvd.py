@@ -13,44 +13,42 @@ CNNVD XML 预处理管道：
 
 import argparse
 import sys
+import tempfile
 from pathlib import Path
 
-from remote_pav import remove_pav
+from remote_pav import remove_pav_with_count
 from transform_cnnvd_xml import transform_xml, default_output_path
 
 
 def process_pipeline(input_path: Path, output_path: Path, xml_version: str = "1.0") -> int:
     """
     执行两步处理管道：
-    1. 删除 PAV 节点（中间文件）
+    1. 删除 PAV 节点（临时目录中的中间文件）
     2. 转换格式
 
     返回: 0=成功, 1=PAV处理失败, 2=格式转换失败
     """
-    # 临时中间文件（用于 PAV 处理结果）
-    temp_no_pav = input_path.parent / f"{input_path.stem}_no_pav{input_path.suffix}"
+    with tempfile.TemporaryDirectory(prefix=".cnnvd-") as tmp_dir:
+        temp_no_pav = Path(tmp_dir) / "no_pav.xml"
 
-    # 步骤1: 删除 PAV 节点
-    print(f"[步骤1/2] 删除 <PAV> 节点...")
-    if not remove_pav(str(input_path), str(temp_no_pav)):
-        return 1
+        # 步骤1: 删除 PAV 节点
+        print(f"[步骤1/2] 删除 <PAV> 节点...")
+        ok, pav_count = remove_pav_with_count(
+            str(input_path), str(temp_no_pav)
+        )
+        if not ok:
+            return 1
+        print(f"  -> 已删除 {pav_count} 个 <PAV> 节点")
 
-    pav_count = sum(1 for _ in open(input_path, 'rb').read().split(b"<PAV>")) - 1
-    print(f"  -> 已删除 {pav_count} 个 <PAV> 节点")
+        # 步骤2: 转换格式
+        print(f"[步骤2/2] 转换格式...")
+        try:
+            count = transform_xml(temp_no_pav, output_path, xml_version)
+        except Exception as exc:
+            print(f"错误: {exc}", file=sys.stderr)
+            return 2
 
-    # 步骤2: 转换格式
-    print(f"[步骤2/2] 转换格式...")
-    try:
-        count = transform_xml(temp_no_pav, output_path, xml_version)
-    except Exception as exc:
-        print(f"错误: {exc}", file=sys.stderr)
-        temp_no_pav.unlink(missing_ok=True)
-        return 2
-
-    print(f"  -> 已转换 {count} 个 cnnvd_items 节点")
-
-    # 清理临时文件
-    temp_no_pav.unlink(missing_ok=True)
+        print(f"  -> 已转换 {count} 个 cnnvd_items 节点")
 
     return 0
 

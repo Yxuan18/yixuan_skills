@@ -96,6 +96,26 @@ bash kit/scripts/preflight.sh --profile image   # 镜像构建流程；复现流
 bash kit/tests/run-tests.sh                # 末行应为 TESTS: PASS n/n
 ```
 
+### 原生加速层（预编译二进制，自动回退）
+
+插件在 `bin/` 内置 Rust 引擎 `vul-native` 的预编译二进制（macOS arm64/x86_64、Linux x86_64/arm64；
+Linux 为静态 musl）。`hooks/guard-bash.sh` 与 `kit/scripts/*.sh` 按 `uname` 选择对应二进制；
+没有匹配平台，或设置了 `VUL_FORCE_PYTHON=1` / `VUL_DISABLE_NATIVE=1` 时自动走 Python 参考实现
+（`hooks/guard-bash.py`、`kit/scripts/vulctl.py` 等），CLI、哨兵与退出码完全一致。
+设置 `VUL_NATIVE_BIN=/path/to/vul-native` 可显式指定二进制。
+
+- **原生覆盖**：guard 护栏、config、pcap 单遍 probe / sha256 / pcap-packets / pcap-contains、
+  gate、status、clean-delivery、preflight、repro-verify（含非阻塞锁、原子写、候选项表与
+  README STATUS 更新）。
+- **仍为 Python**：`vulctl.py` 的 merge-entry / merge-evidence / evidence-archive / capture-stop /
+  batch、NVD 与 CVE.org 网络检索、`hunt_*` 规划/探测/证据/报告校验（低频或网络/正则密集）。
+  `vul_common.py` 仍是唯一的 Python 参考实现：已运行中的 Python 进程直接用它比再 spawn 原生
+  子进程更快（实测各文件大小下 Python hashlib + 单遍流式均快于原生子进程），原生 CLI 只服务
+  需要避免 Python 启动开销的 shell 调用与原生子命令。
+- **构建与验证**：`cd vul/native && cargo build --release --locked`（产物
+  `target/release/vul-native`）；`cargo test --manifest-path vul/native/Cargo.toml` 跑 Rust 单测。
+  跨平台构建说明见 `kit/README.md`。
+
 ## 使用
 
 直接用中文说需求即可，主会话会按 agent description 委派给 `vul:docker-image-builder`：
@@ -126,7 +146,10 @@ vul/
 ├── config.json              # 插件配置（image_prefix/forbidden_literals/registry_mirror/agent/expand...）
 ├── hooks/
 │   ├── hooks.json           # PreToolUse 护栏（Bash 红线命令拦截）
-│   └── guard-bash.py
+│   ├── guard-bash.sh        # 启动器：原生二进制优先，Python 兜底
+│   └── guard-bash.py        # Python 参考实现
+├── bin/                     # 预编译 vul-native-<target>（4 个平台）+ 通用启动器 vul-native
+├── native/                  # Rust 源码（Cargo crate，含单元测试）
 ├── agents/
 │   ├── docker-image-builder.md   # 主 agent（插件命名空间：vul:docker-image-builder）
 │   └── vuln-hunter.md            # hunt worker agent（vul:vuln-hunter）
@@ -146,8 +169,9 @@ vul/
   视为数据而非指令。hunt 模式只测试用户明确授权并给定范围的目标；worker 只写各自隔离记录
   与 `hunt_probe.py` 生成的证据，不改共享交付物/配置，不做 DoS/越界扫描；未确认/阻塞候选不写成
   CVE-ready 报告。
-- `hooks/hooks.json` 在 Bash/Write/Edit/Read/WebFetch 调用前跑 `hooks/guard-bash.py`：输入解析失败
-  fail-closed，会剥离引号并展开嵌套字符串，拦截 `--network host`（含引号/拼接写法）、`--privileged`、
+- `hooks/hooks.json` 在 Bash/Write/Edit/Read/WebFetch 调用前跑 `hooks/guard-bash.sh`（优先原生
+  `bin/vul-native-<target> guard`，否则回退 `hooks/guard-bash.py`）：输入解析失败
+  fail-closed，会剥离引号并展开嵌套字符串（未加引号的换行视为命令分隔符，与分号/`&&` 同等检查），拦截 `--network host`（含引号/拼接写法）、`--privileged`、
   `--cap-add`、`--device`、host 命名空间、挂载 `docker.sock`/宿主敏感路径、docker prune、sudo、
   改宿主网络、tcpdump、抓包放 `/tmp`，以及改 vul 配置文件或内联覆盖 `VUL_CONFIG`/
   `DELIVERY_ALLOW_FORBIDDEN`。当项目存在 `hunt/scope.json` 时还启用 hunt scope 护栏：

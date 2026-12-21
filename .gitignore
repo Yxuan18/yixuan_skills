@@ -36,6 +36,10 @@ tests/
 !mitre-cve-request/tests/
 !vul/kit/tests/
 !daily-cve-report/tests/
+!cve-http-filter/tests/
+!cnnvd_format/tests/
+!pcap-generator/tests/
+!mail-qq/tests/
 .pytest_cache/
 requirements-test.txt
 

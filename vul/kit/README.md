@@ -45,7 +45,55 @@ $KIT/                         # 本目录
     └── bench.py              # 基线/性能采集脚本
 ```
 
-插件根另有 `config.json`（默认配置）、`hooks/hooks.json` + `hooks/guard-bash.py`（Bash 红线护栏）。
+插件根另有 `config.json`（默认配置）、`hooks/hooks.json` + `hooks/guard-bash.sh`（Bash 红线护栏
+启动器：优先 `bin/vul-native-<target>`，否则回退 `hooks/guard-bash.py`）、`bin/`（预编译
+`vul-native`）与 `native/`（Rust 源码与单元测试）。
+
+## 原生加速层（Rust）
+
+热路径由 `native/` 的 Rust crate `vul-native` 实现，`bin/` 内置四个平台的预编译二进制：
+
+| 文件 | 平台 | 说明 |
+|---|---|---|
+| `vul-native-aarch64-apple-darwin` | macOS arm64 | 本机原生 |
+| `vul-native-x86_64-apple-darwin` | macOS x86_64 | 原生 |
+| `vul-native-aarch64-unknown-linux-musl` | Linux arm64 | 静态 musl |
+| `vul-native-x86_64-unknown-linux-musl` | Linux x86_64 | 静态 musl |
+
+子命令：`guard`、`config`、`pcap-probe`、`pcap-packets`、`pcap-contains`、`sha256`、`gate`、
+`status`、`clean-delivery`、`preflight`、`repro-verify`。`hooks/guard-bash.sh` 与
+`kit/scripts/lib.sh` 的 `vul_native_bin` 按 `uname` 选择二进制（macOS 直选；Linux 先 musl 再 gnu）。
+回退与覆盖：`VUL_FORCE_PYTHON=1` 或 `VUL_DISABLE_NATIVE=1` 强制走 Python 参考实现
+（`guard-bash.py`、`vulctl.py`、`vul_config.py`、`vul_common.py`）；`VUL_NATIVE_BIN=<path>` 显式
+指定二进制。两条路径的 CLI、退出码与哨兵一致，测试套件对两者都跑。
+
+刻意**不**从 `vul_common.py` 的 in-process 函数再 spawn 原生子进程：实测 1/4/16/64 MiB 的
+`pcap_probe` 与 `sha256_file` 在 Python 进程内分别为 0.5/1.7/6.7/25.6 ms，而原生子进程为
+3.6/5.2/10.1/29.7 ms（Python 的 hashlib 走 OpenSSL 硬件 SHA，子进程启动固定成本 ~3.5 ms）。
+原生 `pcap-*`/`sha256` CLI 的收益在于 shell 侧省掉 Python 解释器启动（~20 ms）并被原生
+`gate`/`status`/`repro` 内部直接调用。
+
+仍为 Python：`vulctl.py` 的 `merge-entry`/`merge-evidence`/`evidence-archive`/`capture-stop`/
+`batch`（并发合并与调度逻辑）、`nvd_*.py`/`cveorg_search.py`（网络与缓存）、`hunt_*.py`
+（scope、HTTP 探测、证据封存、计划与报告校验——低频且正则/校验规则密集），以及
+`vul_common.py` 的全部 in-process 参考实现。
+
+构建（需要 Rust 稳定版与 C 编译器）：
+
+```bash
+cd vul/native
+cargo test --release                  # 单元测试
+cargo build --release --locked        # 产物 target/release/vul-native
+cp target/release/vul-native ../bin/vul-native-$(rustc -vV | sed -n 's/^host: //p')
+```
+
+跨平台：macOS 另一个架构用 `rustup target add <triple> && cargo build --release --target <triple>`；
+Linux 静态 musl 二进制在对应架构（或 Docker `--platform`）的 `rust:1-bookworm` 容器内安装
+`musl-tools` 后 `cargo build --release --locked --target <arch>-unknown-linux-musl`
+（`CC_<arch>_unknown_linux_musl=musl-gcc`）。本次随插件提交的两个 Linux 静态二进制是在
+macOS 上用 zig 0.17（`zig cc`/`zig ar`，`RUSTFLAGS=-C link-self-contained=no`）交叉编译，并在
+Alpine（amd64/arm64）容器中冒烟验证（`guard` 拦截与 `sha256`）；按上面的 Docker 步骤可在
+Linux 上复现同类产物。修改 `native/` 后必须同时更新 `bin/` 中的二进制。
 
 ## 快速自检与测试
 
@@ -59,8 +107,10 @@ bash "$KIT/tests/run-tests.sh"                     # 末行 TESTS: PASS n/n
 
 - 改规则：只改 `WORKFLOW.md`；细则改 `references/`；不要在 playbook 里复制一套冲突规则。
 - 改脚本：保持统一退出码（0/1/2/3/4）与末行哨兵；改完必须跑 `tests/run-tests.sh`。
-- ID 正则、pcap 解析、SHA256SUMS 解析只在 `vul_common.py` 维护；bash 从 `lib.sh` 的 `$ID_ERE`
-  与 `pcap_packets` 取用，不要再在各脚本里复制一份。
+- ID 正则、pcap 解析、SHA256SUMS 解析的 Python 真源在 `vul_common.py`；原生实现位于
+  `native/src/{pcap,gate,status,repro,guard,config,preflight}.rs`，两者必须保持等价并用
+  `tests/run-tests.sh`（默认原生）+ `VUL_FORCE_PYTHON=1 tests/run-tests.sh`（Python）交叉验证。
+  改规则要同时改两边；bash 从 `lib.sh` 的 `$ID_ERE` 与 `pcap_packets` 取用，不要再复制一份。
 - 机器相关事实走 `config.json`（`image_prefix`/`registry_mirror`/`proxy` 等），不要写死进脚本或 playbook；
   见 `references/config.md`。
 - 文档里的相对路径（`scripts/...` 等）一律相对 `$KIT`；跨目录引用用 `${CLAUDE_PLUGIN_ROOT}`。

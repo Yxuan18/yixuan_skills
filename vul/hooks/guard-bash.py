@@ -77,18 +77,64 @@ def _is_protected_config_path(path):
     return real in _protected_config_paths()
 
 
+def _unquoted_newlines_to_sep(cmd):
+    """Preserve unquoted newlines as command separators.
+
+    shlex treats newlines as plain whitespace, which makes `echo ok\\ncurl ...`
+    look like one command whose arguments include curl.  Replace unquoted
+    newlines with `;` so every downstream rule sees the real command boundary.
+    Newlines inside quotes and escaped newlines are left untouched.
+    """
+    out = []
+    quote = None
+    i = 0
+    n = len(cmd)
+    while i < n:
+        ch = cmd[i]
+        if quote == "'":
+            out.append(ch)
+            if ch == "'":
+                quote = None
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            out.append(ch)
+            out.append(cmd[i + 1])
+            i += 2
+            continue
+        if quote == '"':
+            out.append(ch)
+            if ch == '"':
+                quote = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "\n":
+            out.append(" ; ")
+            i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def _tokenize(cmd):
     """Return (tokens, normalized_text). Quoted/composed words are expanded so
     nested `bash -c 'docker run ...'` strings are inspected too. Falls back to
     quote stripping if the command contains shell constructs shlex cannot parse
     (e.g. heredocs with unmatched apostrophes)."""
+    prepared = _unquoted_newlines_to_sep(cmd)
     try:
-        lx = shlex.shlex(cmd, posix=True, punctuation_chars=";&|()<>")
+        lx = shlex.shlex(prepared, posix=True, punctuation_chars=";&|()<>")
         lx.whitespace_split = True
         lx.commenters = ""
         tokens = list(lx)
     except ValueError:
-        unescaped = re.sub(r"\\(.)", r"\1", cmd)
+        unescaped = re.sub(r"\\(.)", r"\1", prepared)
         unescaped = re.sub(r"[\"']", " ", unescaped)
         tokens = unescaped.split()
     expanded = []

@@ -13,7 +13,7 @@ import urllib.request
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).parent.resolve()
-SETTINGS_FILE = SCRIPT_DIR / "settings.ini"
+SETTINGS_FILE = SCRIPT_DIR.parent / "settings.ini"
 
 
 def load_config() -> configparser.ConfigParser:

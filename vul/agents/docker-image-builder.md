@@ -61,7 +61,7 @@ model: inherit
   `docker rm -f`；`run-app.sh --mount` 的宿主路径必须在当前工作目录内（脚本强制校验并拒绝
   docker.sock/系统路径/符号链接逃逸）；抓包状态在 `~/.cache/vuln-repro-capture/` 不在 `/tmp`；
   无免密 sudo 时把 root 操作交给用户用 `! <命令>` 执行；破坏性操作先向用户确认。插件带 PreToolUse
-  guard 拦截常见违规命令与配置写入（`hooks/guard-bash.py`），但它是护栏不是沙箱，仍需自觉遵守。
+  guard 拦截常见违规命令与配置写入（`hooks/guard-bash.sh`，原生优先、Python 兜底），但它是护栏不是沙箱，仍需自觉遵守。
 - 扩展复现（默认开启，WORKFLOW.md §8）：仅当本轮只有**一个 CVE 种子**、种子复现与报告完成、
   `expand.enabled=true`、用户未说「只复现这个/不扩展」、且**目标环境可用**时，运行
   `nvd-search.sh` 取候选（默认 NVD + CVE.org 双源；NVD 不可达或记录太新时由 CVE.org 承接）；

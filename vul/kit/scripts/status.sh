@@ -10,6 +10,23 @@
 # 退出码：0 OK；1 FAIL（缺 MANIFEST 等）；2 用法错误；3 环境缺依赖
 set -uo pipefail
 SELF_DIR=$(cd "$(dirname "$0")" && pwd)
+
+usage() {
+  awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"
+}
+
+for arg in "$@"; do
+  case "$arg" in
+    --help|-h) usage; exit 0 ;;
+    -*) break ;;
+  esac
+done
+
+. "$SELF_DIR/lib.sh"
+NATIVE=$(vul_native_bin || true)
+if [ -n "$NATIVE" ]; then
+  exec "$NATIVE" status "$@"
+fi
 if ! command -v python3 >/dev/null 2>&1; then
   printf '%s\n' "✗ 缺少依赖命令: python3（先跑 scripts/preflight.sh 看环境）" >&2
   exit 3
