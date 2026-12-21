@@ -2,7 +2,7 @@
   "name": "vul",
   "description": "Local marketplace for the vul plugin (vulnerability reproduction workflow).",
   "owner": {
-    "name": "kali"
+    "name": "yixuan"
   },
   "plugins": [
     {

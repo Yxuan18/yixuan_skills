@@ -152,3 +152,7 @@ cp -r /path/to/yixuan_skills/* ~/.claude/skills/
 - Python 代码使用 `logging` 而非 `print()`
 - 配置通过环境变量而非硬编码
 - 文档按需拆分，SKILL.md 只保留必要信息
+
+## 许可
+
+本项目采用 [MIT License](LICENSE) 开源。
