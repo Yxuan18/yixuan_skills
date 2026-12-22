@@ -168,6 +168,20 @@ struct MergeArgs<'a> {
     discovered_from: &'a str,
 }
 
+fn primary_image_digest(m: &serde_json::Map<String, Value>) -> Option<String> {
+    // Default verified_on only when unambiguous (single image); multi-image must set it explicitly.
+    if let Some(arr) = m.get("images").and_then(|v| v.as_array()) {
+        if arr.len() == 1 {
+            return arr[0].get("digest").and_then(|v| v.as_str()).map(|s| s.to_string());
+        }
+        return None;
+    }
+    m.get("image")
+        .and_then(|v| v.get("digest"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+}
+
 fn merge_manifest_entry(a: &MergeArgs) -> i32 {
     if !matches!(a.verdict, "PASS" | "FAIL" | "UNVERIFIED") {
         err(&format!(
@@ -212,6 +226,7 @@ fn merge_manifest_entry(a: &MergeArgs) -> i32 {
             Value::String(path_relative(&root, &lexical_abs(Path::new(x))))
         }
     };
+    let primary_digest = primary_image_digest(&m_obj);
     let cves = m_obj.get_mut("cves").unwrap().as_array_mut().unwrap();
     let mut idx = None;
     for (i, c) in cves.iter().enumerate() {
@@ -253,6 +268,11 @@ fn merge_manifest_entry(a: &MergeArgs) -> i32 {
             "discovered_from".to_string(),
             Value::String(a.discovered_from.to_string()),
         );
+    }
+    if !entry.get("verified_on").map(|v| v.is_string()).unwrap_or(false) {
+        if let Some(d) = &primary_digest {
+            entry.insert("verified_on".to_string(), Value::String(d.clone()));
+        }
     }
     if a.verdict == "PASS" {
         entry.insert(

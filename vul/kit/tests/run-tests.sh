@@ -95,12 +95,12 @@ run() { OUT=$("$@" 2>&1); RC=$?; }
 assert_rc() {
   local desc="$1" exp="$2"
   if [ "$RC" -eq "$exp" ]; then PASS=$((PASS+1)); echo "  [ok]   $desc"
-  else FAIL=$((FAIL+1)); echo "  [FAIL] $desc (rc=$RC expected=$exp)"; printf '%s\n' "$OUT" | sed -n '1,8p' | sed 's/^/         /'; fi
+  else FAIL=$((FAIL+1)); echo "  [FAIL] $desc (rc=$RC expected=$exp)"; printf '%s\n' "$OUT" | sed -n '1,20p' | sed 's/^/         /'; fi
 }
 assert_out() {
   local desc="$1" needle="$2"
   if printf '%s' "$OUT" | grep -Fq -- "$needle"; then PASS=$((PASS+1)); echo "  [ok]   $desc"
-  else FAIL=$((FAIL+1)); echo "  [FAIL] $desc (output missing: $needle)"; printf '%s\n' "$OUT" | sed -n '1,8p' | sed 's/^/         /'; fi
+  else FAIL=$((FAIL+1)); echo "  [FAIL] $desc (output missing: $needle)"; printf '%s\n' "$OUT" | sed -n '1,20p' | sed 's/^/         /'; fi
 }
 assert_not_out() {
   local desc="$1" needle="$2"
@@ -191,11 +191,11 @@ CVE="CVE-2026-900001"
 LOW="cve-2026-900001"
 
 echo "== 1. 脚本 --help / bash -n / 用法约定 =="
-for s in preflight delivery-check repro-verify capture-pcap verify-image export-image run-app analyze-image clean-delivery status config nvd-search hunt-check hunt-plan-check; do
+for s in preflight delivery-check repro-verify capture-pcap verify-image firmware-verify export-image run-app analyze-image clean-delivery status config nvd-search hunt-check hunt-plan-check; do
   run "$S/$s.sh" --help
   assert_rc "$s.sh --help 退出 0" 0
 done
-for s in preflight delivery-check repro-verify clean-delivery status config; do
+for s in preflight delivery-check repro-verify firmware-verify clean-delivery status config; do
   OUT=$("$S/$s.sh" --help 2>&1)
   case "$OUT" in
     usage:*) PASS=$((PASS+1)); echo "  [ok]   $s.sh --help 输出 usage" ;;
@@ -1042,10 +1042,15 @@ run env PATH="$MOCKE:$PATH" MOCK_LOADED="$T/loaded_1" MOCK_PAYLOAD_DIR="$T/paylo
   MOCK_ID1="$IDA" MOCK_ID2="$IDB" "$S/export-image.sh" topsec/app:1.0 "$T/exportout" name
 assert_rc "export-image load 后镜像 ID 不一致 → 1" 1
 assert_out "报镜像 ID 不一致" "镜像 ID 不一致"
+assert_no_file "export-image 校验失败不发布最终 tar" "$T/exportout/name.tar"
+assert_no_file "export-image 校验失败不留下 .sha256" "$T/exportout/name.tar.sha256"
 run env PATH="$MOCKE:$PATH" MOCK_LOADED="$T/loaded_2" MOCK_PAYLOAD_DIR="$T/payloaddir" \
   MOCK_ID1="$IDA" MOCK_ID2="$IDA" "$S/export-image.sh" topsec/app:1.0 "$T/exportout2" name
 assert_rc "export-image load 后镜像 ID 一致 → 0" 0
 assert_out "export-image 输出 PASS" "EXPORT_IMAGE: PASS"
+run env PATH="$MOCKE:$PATH" MOCK_LOADED="$T/loaded_2" MOCK_PAYLOAD_DIR="$T/payloaddir" \
+  MOCK_ID1="$IDA" MOCK_ID2="$IDA" "$S/export-image.sh" topsec/app:1.0 "$T/exportout2" '../evil'
+assert_rc "export-image 包名路径穿越 → 2" 2
 
 echo "== 10. preflight 输出哨兵 =="
 run "$S/preflight.sh" --profile image
@@ -2639,6 +2644,340 @@ run env VUL_NVD_OFFLINE=1 VUL_NVD_FIXTURE_API_SEARCH="$T/prior_art_fixture.json"
   python3 "$S/hunt_prior_art.py" --report "$HPROJ/hunt/findings/VULN-hunt-fixture.md" --fail-on-match
 assert_rc "hunt_prior_art --fail-on-match 有匹配 → 1" 1
 assert_out "hunt_prior_art report 查询哨兵" "HUNT_PRIOR_ART: OK matches=1"
+
+echo "== 18. 完整固件拟真镜像 / tar 交付 / firmware-verify / register-image =="
+cat > "$T/gen_fw_fixture.py" <<'PY'
+#!/usr/bin/env python3
+import hashlib, json, os, sys
+d = sys.argv[1]
+os.makedirs(d, exist_ok=True)
+tar_bytes = b"firmware-tar-binary\x00" + b"x" * 160
+tar_name = "topsec-app-1.0.tar"
+open(os.path.join(d, tar_name), "wb").write(tar_bytes)
+tar_sha = hashlib.sha256(tar_bytes).hexdigest()
+fw_digest = "sha256:" + "b" * 64
+checks = [
+    {"name": "web-root", "protocol": "http", "port": 80, "path": "/",
+     "expect_code": 200, "expect_body": "OK"},
+    {"name": "tcp-alt", "protocol": "tcp", "port": 443},
+]
+results = [
+    {"name": "web-root", "ok": True, "protocol": "http", "port": 80, "observed": "HTTP 200"},
+    {"name": "tcp-alt", "ok": True, "protocol": "tcp", "port": 443, "observed": "tcp connect ok"},
+]
+img = {
+    "role": "firmware",
+    "tag": "fixture/fw:1.0",
+    "digest": fw_digest,
+    "fidelity": "rootfs-userspace",
+    "firmware": {
+        "vendor": "Linksys", "product": "LN11", "version": "1.0.9.216616",
+        "requested_version": "1.0.9.216616", "filename": "FW_LN11_1.0.9.216616.img",
+        "source": "vendor-portal", "sha256": "c" * 64, "rootfs_sha256": "d" * 64,
+        "extraction_tool": "unsquashfs 4.6",
+        "modifications": ["qemu-arm-static wrapper", "synthetic NVRAM"],
+        "fallback": False, "restart": True,
+    },
+    "emulation": {
+        "mode": "qemu-user", "arch": "arm",
+        "limitations": ["host kernel; no wireless; no MTD/NVRAM ioctl"],
+    },
+    "checks": checks,
+    "verification": {
+        "ok": True, "image_digest": fw_digest, "verified_at": "2026-01-01T00:00:00Z",
+        "checks_total": 2, "checks_passed": 2, "results": results, "restart_ok": True,
+    },
+    "tar_sha256": tar_sha, "tar_bytes": len(tar_bytes),
+}
+m = {"schema": 1, "software": "LN11", "version": "1.0.9.216616",
+     "images": [img], "cves": []}
+json.dump(m, open(os.path.join(d, "MANIFEST.json"), "w"), ensure_ascii=False, indent=2)
+open(os.path.join(d, "FIRMWARE.md"), "w").write(
+    "# LN11 固件镜像\n\n原厂固件哈希已核对；已知偏差见 MANIFEST。\n")
+PY
+gen_fw() { python3 "$T/gen_fw_fixture.py" "$1"; }
+mutate_fw() { python3 - "$1" "$2" <<'PY'
+import json, sys
+p = sys.argv[1]; expr = sys.argv[2]
+m = json.load(open(p))
+exec(expr, {"m": m, "img": m["images"][0]})
+json.dump(m, open(p, "w"), ensure_ascii=False, indent=2)
+PY
+}
+
+gen_fw "$T/fw_ok"
+run "$S/delivery-check.sh" "$T/fw_ok"
+assert_rc "纯固件镜像（cves=[]、checks/verification/tar/FIRMWARE.md）→ 0" 0
+assert_out "固件门禁 PASS" "DELIVERY_CHECK: PASS"
+
+gen_fw "$T/fw_md"; rm "$T/fw_md/FIRMWARE.md"
+run "$S/delivery-check.sh" "$T/fw_md"
+assert_rc "固件镜像缺 FIRMWARE.md → 1" 1
+
+gen_fw "$T/fw_ph"; printf '# TODO\n<已知偏差>\n' > "$T/fw_ph/FIRMWARE.md"
+run "$S/delivery-check.sh" "$T/fw_ph"
+assert_rc "FIRMWARE.md 留占位符 → 1" 1
+
+gen_fw "$T/fw_nosha"; mutate_fw "$T/fw_nosha/MANIFEST.json" 'img["firmware"]["sha256"]="bad"'
+run "$S/delivery-check.sh" "$T/fw_nosha"
+assert_rc "固件 provenance sha256 非法 → 1" 1
+
+gen_fw "$T/fw_limits"; mutate_fw "$T/fw_limits/MANIFEST.json" 'img["emulation"]["limitations"]=[]'
+run "$S/delivery-check.sh" "$T/fw_limits"
+assert_rc "rootfs-userspace limitations 为空 → 1" 1
+
+gen_fw "$T/fw_fallback"; mutate_fw "$T/fw_fallback/MANIFEST.json" 'img["firmware"]["requested_version"]="9.9.9"; img["firmware"]["fallback"]=False'
+run "$S/delivery-check.sh" "$T/fw_fallback"
+assert_rc "版本回退未声明 fallback → 1" 1
+mutate_fw "$T/fw_fallback/MANIFEST.json" 'img["firmware"]["fallback"]=True; img["firmware"]["fallback_reason"]="requested absent"'
+run "$S/delivery-check.sh" "$T/fw_fallback"
+assert_rc "显式 fallback + reason → 0" 0
+
+gen_fw "$T/fw_badv"; mutate_fw "$T/fw_badv/MANIFEST.json" 'img["verification"]["image_digest"]="sha256:"+"e"*64'
+run "$S/delivery-check.sh" "$T/fw_badv"
+assert_rc "verification.image_digest 与镜像不符 → 1" 1
+
+gen_fw "$T/fw_nores"; mutate_fw "$T/fw_nores/MANIFEST.json" 'img["verification"]["results"]=img["verification"]["results"][:1]'
+run "$S/delivery-check.sh" "$T/fw_nores"
+assert_rc "verification.results 与 checks 数目不符 → 1" 1
+
+gen_fw "$T/fw_norestart"; mutate_fw "$T/fw_norestart/MANIFEST.json" 'img["verification"].pop("restart_ok",None)'
+run "$S/delivery-check.sh" "$T/fw_norestart"
+assert_rc "restart=true 缺 restart_ok → 1" 1
+
+gen_fw "$T/fw_notar"; rm "$T/fw_notar/topsec-app-1.0.tar"
+run "$S/delivery-check.sh" "$T/fw_notar"
+assert_rc "固件声明的 tar 不存在 → 1" 1
+
+gen_fw "$T/fw_extratar"; printf '\x00EXTRA' > "$T/fw_extratar/extra.tar"
+run "$S/delivery-check.sh" "$T/fw_extratar"
+assert_rc "顶层未登记 tar → 1" 1
+
+gen_fw "$T/fw_tarsize"; mutate_fw "$T/fw_tarsize/MANIFEST.json" 'img["tar_bytes"] += 1'
+run "$S/delivery-check.sh" "$T/fw_tarsize"
+assert_rc "tar_bytes 与实际不符 → 1" 1
+
+gen_fw "$T/fw_tarmod"; printf 'Y' >> "$T/fw_tarmod/topsec-app-1.0.tar"
+run "$S/delivery-check.sh" "$T/fw_tarmod"
+assert_rc "tar 内容被改导致 sha 不符 → 1" 1
+
+gen "$T/g_empty_cves" "$CVE"; python3 - "$T/g_empty_cves/MANIFEST.json" <<'PY'
+import json, sys
+p = sys.argv[1]; m = json.load(open(p)); m["cves"] = []
+json.dump(m, open(p, "w"), ensure_ascii=False, indent=2)
+PY
+run "$S/delivery-check.sh" "$T/g_empty_cves"
+assert_rc "非固件镜像 cves=[] → 1" 1
+
+# 多镜像：旧 repro + 新 firmware，CVE 必须 verified_on 绑定
+gen "$T/fw_multi" "$CVE"
+python3 - "$T/fw_multi" <<'PY'
+import hashlib, json, os, sys
+d = sys.argv[1]
+mp = os.path.join(d, "MANIFEST.json")
+m = json.load(open(mp))
+tar_bytes = b"multi-tar\x00" + b"z" * 64
+open(os.path.join(d, "fw.tar"), "wb").write(tar_bytes)
+fw_digest = "sha256:" + "f" * 64
+checks = [{"name": "web", "protocol": "http", "port": 80, "path": "/"}]
+fw_img = {
+    "role": "firmware", "tag": "fixture/fw:1.0", "digest": fw_digest,
+    "fidelity": "rootfs-userspace",
+    "firmware": {"vendor": "V", "product": "P", "version": "1.0",
+                 "filename": "fw.bin", "source": "local", "sha256": "1" * 64,
+                 "rootfs_sha256": "2" * 64, "extraction_tool": "unsquashfs",
+                 "modifications": []},
+    "emulation": {"mode": "qemu-user", "arch": "arm", "limitations": ["host kernel"]},
+    "checks": checks,
+    "verification": {"ok": True, "image_digest": fw_digest,
+                     "verified_at": "2026-01-01T00:00:00Z", "checks_total": 1,
+                     "checks_passed": 1,
+                     "results": [{"name": "web", "ok": True, "observed": "HTTP 200"}]},
+    "tar_sha256": hashlib.sha256(tar_bytes).hexdigest(), "tar_bytes": len(tar_bytes),
+}
+repro_img = {"role": "repro", "tag": m["image"]["tag"], "digest": m["image"]["digest"]}
+m["images"] = [repro_img, fw_img]
+json.dump(m, open(mp, "w"), ensure_ascii=False, indent=2)
+open(os.path.join(d, "FIRMWARE.md"), "w").write("# FW\n\n来源/偏差已登记。\n")
+PY
+run "$S/delivery-check.sh" "$T/fw_multi"
+assert_rc "多镜像 CVE 缺 verified_on → 1" 1
+python3 - "$T/fw_multi/MANIFEST.json" <<'PY'
+import json, sys
+p = sys.argv[1]; m = json.load(open(p))
+m["cves"][0]["verified_on"] = m["image"]["digest"]
+json.dump(m, open(p, "w"), ensure_ascii=False, indent=2)
+PY
+run "$S/delivery-check.sh" "$T/fw_multi"
+assert_rc "多镜像 CVE 正确 verified_on → 0" 0
+
+# 单 repro 镜像声明 tar 时 CVE 也要 verified_on（防止换 tar 后旧 PASS 仍过门禁）
+gen "$T/g_tar_repro" "$CVE"
+python3 - "$T/g_tar_repro" <<'PY'
+import hashlib, json, os, sys
+d = sys.argv[1]; mp = os.path.join(d, "MANIFEST.json")
+m = json.load(open(mp))
+raw = b"repro-tar\x00" + b"q" * 64
+open(os.path.join(d, "repro.tar"), "wb").write(raw)
+m["image"]["tar_sha256"] = hashlib.sha256(raw).hexdigest()
+m["image"]["tar_bytes"] = len(raw)
+json.dump(m, open(mp, "w"), ensure_ascii=False, indent=2)
+PY
+run "$S/delivery-check.sh" "$T/g_tar_repro"
+assert_rc "repro 声明 tar 但 CVE 缺 verified_on → 1" 1
+python3 - "$T/g_tar_repro/MANIFEST.json" <<'PY'
+import json, sys
+p = sys.argv[1]; m = json.load(open(p))
+m["cves"][0]["verified_on"] = m["image"]["digest"]
+json.dump(m, open(p, "w"), ensure_ascii=False, indent=2)
+PY
+run "$S/delivery-check.sh" "$T/g_tar_repro"
+assert_rc "repro 声明 tar + verified_on → 0" 0
+
+# clean-delivery 保留已登记 tar、归档 .tar.sha256 / 构建目录
+gen_fw "$T/fw_clean"
+mkdir -p "$T/fw_clean/docker"; echo 'FROM scratch' > "$T/fw_clean/docker/Dockerfile"
+printf 'deadbeef  topsec-app-1.0.tar\n' > "$T/fw_clean/topsec-app-1.0.tar.sha256"
+run "$S/clean-delivery.sh" "$T/fw_clean" --archive "$T/fw_clean_build"
+assert_rc "clean-delivery 保留固件 tar 后门禁 PASS → 0" 0
+assert_out "固件 clean 输出 PASS" "CLEAN_DELIVERY: PASS"
+assert_file "已登记 tar 保留在交付根" "$T/fw_clean/topsec-app-1.0.tar"
+assert_no_file ".tar.sha256 被归档移出" "$T/fw_clean/topsec-app-1.0.tar.sha256"
+assert_no_file "docker/ 被归档移出" "$T/fw_clean/docker"
+assert_file "归档目录保留 .tar.sha256" "$T/fw_clean_build/topsec-app-1.0.tar.sha256"
+
+# preflight firmware profile 输出工具检查
+run "$S/preflight.sh" --profile firmware
+assert_out "preflight firmware 输出 profile" "profile=firmware"
+assert_out "preflight firmware 输出 firmware-tools 行" "firmware-tools"
+
+# firmware-verify 用 mock docker/curl：假镜像 digest 匹配 + 回写 verification
+gen_fw "$T/fw_verify"
+python3 - "$T/fw_verify/MANIFEST.json" <<'PY'
+import json, sys
+p = sys.argv[1]; m = json.load(open(p)); img = m["images"][0]
+img.pop("verification", None)
+img["firmware"]["restart"] = True
+img["checks"] = [
+    {"name": "web80", "protocol": "http", "port": 80, "path": "/", "expect_code": 200, "expect_body": "OK"},
+    {"name": "web443", "protocol": "http", "port": 443, "path": "/JNAP/", "method": "POST",
+     "headers": {"X-JNAP-Action": "x"}, "body": "{}", "expect_code": 200, "expect_body": "OK"},
+]
+json.dump(m, open(p, "w"), ensure_ascii=False, indent=2)
+PY
+FWD="sha256:$(printf 'b%.0s' $(seq 1 64))"
+MOCKFW="$T/mockfw"; mkdir -p "$MOCKFW" "$T/fwv_state"
+cat > "$MOCKFW/docker" <<'SH'
+#!/bin/bash
+state="${MOCKFW_STATE:?}"
+cmd="${1:-}"
+if [ "$cmd" = "image" ] && [ "${2:-}" = "inspect" ]; then
+  printf '%s\n' "${MOCK_FW_ID:-}"
+  exit 0
+fi
+if [ "$cmd" = "run" ]; then
+  shift; name=""
+  while [ $# -gt 0 ]; do
+    case "$1" in --name) name="$2"; shift 2 ;; *) shift ;; esac
+  done
+  [ -n "$name" ] && printf '%s\n' "$name" > "$state/name"
+  touch "$state/running"
+  exit 0
+fi
+if [ "$cmd" = "ps" ]; then [ -f "$state/running" ] && cat "$state/name"; exit 0; fi
+if [ "$cmd" = "port" ]; then
+  case "${3:-}" in
+    80/tcp) echo "0.0.0.0:32768"; exit 0 ;;
+    443/tcp) echo "0.0.0.0:32769"; exit 0 ;;
+    *) exit 1 ;;
+  esac
+fi
+if [ "$cmd" = "logs" ]; then echo "logs"; exit 0; fi
+if [ "$cmd" = "restart" ]; then exit 0; fi
+if [ "$cmd" = "rm" ]; then rm -f "$state/running"; exit 0; fi
+exit 0
+SH
+cat > "$MOCKFW/curl" <<'SH'
+#!/bin/bash
+out=""; w=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    -w) w="$2"; shift 2 ;;
+    -X|-H|--data-binary|-m) shift 2 ;;
+    *) shift ;;
+  esac
+done
+[ -n "$out" ] && printf '%s' "${MOCK_FW_BODY:-OK}" > "$out"
+[ -n "$w" ] && printf '%s' "${MOCK_FW_CODE:-200}"
+SH
+chmod +x "$MOCKFW/docker" "$MOCKFW/curl"
+run env PATH="$MOCKFW:$PATH" MOCKFW_STATE="$T/fwv_state" MOCK_FW_ID="$FWD" \
+  MOCK_FW_CODE=200 MOCK_FW_BODY=OK \
+  "$S/firmware-verify.sh" fakefw --project "$T/fw_verify" --wait 2 --update-manifest
+assert_rc "firmware-verify 全部 checks + restart → 0" 0
+assert_out "firmware-verify 输出 PASS 哨兵" "FIRMWARE_VERIFY: PASS checks=2"
+if python3 - "$T/fw_verify/MANIFEST.json" "$FWD" <<'PY'
+import json, sys
+m = json.load(open(sys.argv[1])); v = m["images"][0]["verification"]
+assert v["ok"] is True and v["image_digest"] == sys.argv[2]
+assert v["checks_total"] == 2 and v["checks_passed"] == 2 and v["restart_ok"] is True
+assert {r["name"] for r in v["results"]} == {"web80", "web443"}
+PY
+then PASS=$((PASS+1)); echo "  [ok]   firmware-verify 回写 verification（digest/results/restart_ok）"
+else FAIL=$((FAIL+1)); echo "  [FAIL] firmware-verify 回写 verification 内容不对"; fi
+run "$S/delivery-check.sh" "$T/fw_verify"
+assert_rc "firmware-verify 回写后固件门禁 PASS → 0" 0
+
+gen_fw "$T/fw_badid"
+python3 - "$T/fw_badid/MANIFEST.json" <<'PY'
+import json, sys
+p = sys.argv[1]; m = json.load(open(p)); m["images"][0].pop("verification", None)
+json.dump(m, open(p, "w"), ensure_ascii=False, indent=2)
+PY
+rm -f "$T/fwv_state/running"
+run env PATH="$MOCKFW:$PATH" MOCKFW_STATE="$T/fwv_state" MOCK_FW_ID="sha256:$(printf 'e%.0s' $(seq 1 64))" \
+  MOCK_FW_CODE=200 MOCK_FW_BODY=OK \
+  "$S/firmware-verify.sh" fakefw --project "$T/fw_badid" --wait 1 --update-manifest
+assert_rc "firmware-verify 镜像 ID 与 MANIFEST digest 不一致 → 1" 1
+assert_out "firmware-verify 报 digest 不一致" "digest 不一致"
+
+# export-image --manifest 集成：原子 tar + 回写 digest/tar_sha256/tar_bytes + 无 sidecar
+gen "$T/exp_man" "$CVE"
+run env PATH="$MOCKE:$PATH" MOCK_LOADED="$T/loaded_expman" MOCK_PAYLOAD_DIR="$T/payloaddir" \
+  MOCK_ID1="$IDA" MOCK_ID2="$IDA" \
+  "$S/export-image.sh" topsec/app:1.0 "$T/exp_man" expimg --manifest "$T/exp_man" --role repro --no-sidecar
+assert_rc "export-image --manifest 回写清单 → 0" 0
+assert_out "export-image --manifest 输出 PASS" "EXPORT_IMAGE: PASS"
+assert_file "export-image 产出项目根顶层 tar" "$T/exp_man/expimg.tar"
+assert_no_file "export-image --no-sidecar 不写 .tar.sha256" "$T/exp_man/expimg.tar.sha256"
+if python3 - "$T/exp_man" "$IDA" <<'PY'
+import hashlib, json, os, sys
+d, ida = sys.argv[1], sys.argv[2]
+m = json.load(open(os.path.join(d, "MANIFEST.json")))
+img = m["image"]
+raw = open(os.path.join(d, "expimg.tar"), "rb").read()
+assert img["digest"] == ida
+assert img["tar_sha256"] == hashlib.sha256(raw).hexdigest()
+assert img["tar_bytes"] == len(raw)
+assert img["tag"] == "topsec/app:1.0"
+PY
+then PASS=$((PASS+1)); echo "  [ok]   export-image --manifest 回写 tag/digest/tar_sha256/tar_bytes"
+else FAIL=$((FAIL+1)); echo "  [FAIL] export-image --manifest 回写内容不对"; fi
+
+# register-image：导出后把 tar_sha256/tar_bytes/digest 原子写入 MANIFEST
+gen "$T/reg_proj" "$CVE"
+run python3 "$S/vulctl.py" register-image --project "$T/reg_proj" --role repro \
+  --tag "fixture:2.0" --digest "$IDA" --tar-sha256 "$(printf 'a%.0s' $(seq 1 64))" --tar-bytes 1234
+assert_rc "register-image → 0" 0
+if python3 - "$T/reg_proj/MANIFEST.json" "$IDA" <<'PY'
+import json, sys
+m = json.load(open(sys.argv[1])); img = m["image"]
+assert img["digest"] == sys.argv[2] and img["tar_bytes"] == 1234
+assert img["tar_sha256"] == "a" * 64 and img["tag"] == "fixture:2.0"
+PY
+then PASS=$((PASS+1)); echo "  [ok]   register-image 更新 digest/tag/tar_sha256/tar_bytes"
+else FAIL=$((FAIL+1)); echo "  [FAIL] register-image 更新内容不对"; fi
 
 echo
 TOTAL=$((PASS + FAIL))

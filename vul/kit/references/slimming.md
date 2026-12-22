@@ -1,5 +1,8 @@
 # 镜像瘦身
 
+> **不适用于完整固件/拟真镜像**（`role=firmware`）：用户要求完整固件、像真机、原厂 rootfs 时，
+> 不要裁剪/删包/合并层破坏固件完整性；体积大是预期成本。见 `references/firmware-emulation.md`。
+
 目标：体积能压则压。汇报时给出 `docker images` 的 SIZE 前后对比。
 
 ## 按收益排序

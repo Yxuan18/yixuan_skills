@@ -16,6 +16,8 @@ Commands:
   clean-delivery <project-root> ...   archive non-deliverables + in-process gate
   repro-verify ...                    strict PoC verdict + PCAP/nonce evidence checks
   batch --project DIR --spec FILE     isolated per-CVE verification + safe atomic merge
+  firmware-verify ...                 firmware image checks + verification write-back
+  register-image ...                  bind exported tar sha256/bytes + digest to MANIFEST
 
 Exit codes: 0 PASS/OK; 1 FAIL; 2 USAGE; 3 ENV; 4 UNVERIFIED (repro only).
 """
@@ -131,6 +133,317 @@ def _scan_forbidden(root, lits):
             if lit.casefold() in text:
                 hits.append((rel, lit))
     return hits
+
+
+
+IMAGE_ROLES = ("repro", "firmware")
+FIDELITIES = ("service-repro", "rootfs-userspace", "system-emulated")
+HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+ISO_VERIFIED_RE = re.compile(r"^\d{4}-\d{2}-\d{2}([T ].*)?$")
+FIRMWARE_MD_PLACEHOLDERS = [
+    "<原厂固件", "<固件版本", "<厂商", "<产品", "<仿真方式", "<已知偏差",
+    "<填写", "TODO",
+]
+
+
+def _is_int(x):
+    return isinstance(x, int) and not isinstance(x, bool)
+
+
+def _nonempty_str(x):
+    return isinstance(x, str) and bool(x.strip())
+
+
+def _validate_probe(c, label, errs, seen_names):
+    if not isinstance(c, dict):
+        errs.append(f"{label} 必须是对象")
+        return None
+    name = c.get("name")
+    if not _nonempty_str(name):
+        errs.append(f"{label}.name 必须是非空字符串")
+        name = None
+    elif name in seen_names:
+        errs.append(f"{label}.name 重复: {name}")
+    else:
+        seen_names.add(name)
+    proto = c.get("protocol")
+    if proto not in ("http", "tcp"):
+        errs.append(f"{label}.protocol 必须是 http 或 tcp（实际 {proto!r}）")
+    port = c.get("port")
+    if not _is_int(port) or not (1 <= port <= 65535):
+        errs.append(f"{label}.port 必须是 1-65535 的整数（实际 {port!r}）")
+    if proto == "http":
+        path = c.get("path")
+        if not isinstance(path, str) or not path.startswith("/"):
+            errs.append(f"{label}.path 必须是以 / 开头的字符串")
+        if "method" in c and not _nonempty_str(c.get("method")):
+            errs.append(f"{label}.method 必须是非空字符串")
+        if "headers" in c:
+            hdrs = c.get("headers")
+            if not isinstance(hdrs, dict) or any(
+                    not isinstance(k, str) or not k or not isinstance(v, str)
+                    for k, v in hdrs.items()):
+                errs.append(f"{label}.headers 必须是字符串到字符串的对象")
+        if "body" in c and not isinstance(c.get("body"), str):
+            errs.append(f"{label}.body 必须是字符串")
+        if "expect_code" in c and (
+                not _is_int(c.get("expect_code"))
+                or not (100 <= c.get("expect_code") <= 599)):
+            errs.append(f"{label}.expect_code 必须是 100-599 的整数")
+        if "expect_body" in c and not _nonempty_str(c.get("expect_body")):
+            errs.append(f"{label}.expect_body 必须是非空字符串")
+    return {"name": name, "protocol": proto, "port": port}
+
+
+def _validate_verification(e, label, errs, digest, raw_checks, check_names, fw):
+    ver = e.get("verification")
+    if not isinstance(ver, dict):
+        errs.append(f"{label}.verification 缺失：固件镜像必须由 firmware-verify.sh 校验并回写")
+        return
+    if ver.get("ok") is not True:
+        errs.append(f"{label}.verification.ok 必须为 true（未通过固件校验）")
+    if ver.get("image_digest") != digest:
+        errs.append(f"{label}.verification.image_digest 必须等于该镜像 digest（防止旧验证挂到新镜像）")
+    va = ver.get("verified_at")
+    if not isinstance(va, str) or not ISO_VERIFIED_RE.match(va):
+        errs.append(f"{label}.verification.verified_at 必须是 ISO 日期/时间")
+    total = len(raw_checks)
+    if ver.get("checks_total") != total or ver.get("checks_passed") != total:
+        errs.append(f"{label}.verification checks_total/checks_passed 必须等于 checks 数 {total}")
+    results = ver.get("results")
+    if not isinstance(results, list) or len(results) != total:
+        errs.append(f"{label}.verification.results 必须与 checks 一一对应")
+    else:
+        res_by_name = {}
+        for r in results:
+            if not isinstance(r, dict) or not _nonempty_str(r.get("name")):
+                errs.append(f"{label}.verification.results 条目必须含 name/ok")
+                continue
+            if r.get("ok") is not True:
+                errs.append(f"{label}.verification.results[{r.get('name')}].ok 必须为 true")
+            res_by_name[r.get("name")] = r
+        for n in check_names:
+            if n not in res_by_name:
+                errs.append(f"{label}.verification.results 缺少探测结果: {n}")
+    if isinstance(fw, dict) and fw.get("restart") is True and ver.get("restart_ok") is not True:
+        errs.append(f"{label}.verification.restart_ok 必须为 true（firmware.restart=true）")
+
+
+def _validate_image_object(e, label, errs, role_required, require_verification=True):
+    """Validate one image object; return normalized info or None."""
+    if not isinstance(e, dict):
+        errs.append(f"{label} 必须是对象")
+        return None
+    tag = e.get("tag")
+    if not _nonempty_str(tag):
+        errs.append(f"{label}.tag 必须是非空字符串")
+    digest = e.get("digest")
+    digest_ok = isinstance(digest, str) and bool(re.match(r"^sha256:[0-9a-f]{64}$", digest))
+    if not digest_ok:
+        errs.append(f"{label}.digest 必须是 sha256:<64 位小写 hex>（实际 {digest!r}）")
+    role = e.get("role")
+    if role_required:
+        if role not in IMAGE_ROLES:
+            errs.append(f"{label}.role 必须是 repro 或 firmware（实际 {role!r}）")
+    else:
+        if role is None:
+            role = "repro"
+        elif role not in IMAGE_ROLES:
+            errs.append(f"{label}.role 必须是 repro 或 firmware（实际 {role!r}）")
+    fidelity = e.get("fidelity")
+    tar_sha = e.get("tar_sha256")
+    tar_bytes = e.get("tar_bytes")
+    has_tar_decl = ("tar_sha256" in e) or ("tar_bytes" in e)
+    tar_info = None
+    if role == "firmware" or has_tar_decl:
+        sha_ok = isinstance(tar_sha, str) and bool(HEX64_RE.match(tar_sha))
+        bytes_ok = _is_int(tar_bytes) and tar_bytes > 0
+        if not sha_ok:
+            errs.append(f"{label}.tar_sha256 必须是 64 位小写 hex（firmware 镜像必填）")
+        if not bytes_ok:
+            errs.append(f"{label}.tar_bytes 必须是正整数（firmware 镜像必填）")
+        if sha_ok and bytes_ok:
+            tar_info = (tar_sha, tar_bytes)
+    if role == "repro":
+        if fidelity is not None and fidelity != "service-repro":
+            errs.append(f"{label}.fidelity 对 repro 镜像只能省略或为 service-repro")
+    elif role == "firmware":
+        if fidelity not in ("rootfs-userspace", "system-emulated"):
+            errs.append(f"{label}.fidelity 必须是 rootfs-userspace|system-emulated（实际 {fidelity!r}）")
+        fw = e.get("firmware")
+        checks = []
+        if not isinstance(fw, dict):
+            errs.append(f"{label}.firmware 必须是对象（vendor/product/version/filename/sha256/source/rootfs_sha256/extraction_tool/modifications）")
+        else:
+            for k in ("vendor", "product", "version", "filename", "source", "extraction_tool"):
+                if not _nonempty_str(fw.get(k)):
+                    errs.append(f"{label}.firmware.{k} 必须是非空字符串")
+            fn = fw.get("filename")
+            if isinstance(fn, str) and ("/" in fn or "\\" in fn or ".." in fn):
+                errs.append(f"{label}.firmware.filename 必须是纯文件名（不含路径/..）")
+            for k in ("sha256", "rootfs_sha256"):
+                v = fw.get(k)
+                if not isinstance(v, str) or not HEX64_RE.match(v):
+                    errs.append(f"{label}.firmware.{k} 必须是 64 位小写 hex")
+            mods = fw.get("modifications")
+            if not isinstance(mods, list) or any(not _nonempty_str(x) for x in mods):
+                errs.append(f"{label}.firmware.modifications 必须是字符串数组（无改动也要写 []）")
+            fb = fw.get("fallback", False)
+            if not isinstance(fb, bool):
+                errs.append(f"{label}.firmware.fallback 必须是布尔值")
+                fb = False
+            reqv = fw.get("requested_version")
+            if reqv is not None and not _nonempty_str(reqv):
+                errs.append(f"{label}.firmware.requested_version 必须是非空字符串")
+            if fb:
+                if not _nonempty_str(fw.get("requested_version")):
+                    errs.append(f"{label}.firmware.fallback=true 必须登记 requested_version")
+                if not _nonempty_str(fw.get("fallback_reason")):
+                    errs.append(f"{label}.firmware.fallback=true 必须登记 fallback_reason")
+            if _nonempty_str(reqv) and _nonempty_str(fw.get("version")) and reqv != fw.get("version") and not fb:
+                errs.append(f"{label}.firmware.version 与 requested_version 不一致，必须显式 fallback=true + fallback_reason")
+            if "restart" in fw and not isinstance(fw.get("restart"), bool):
+                errs.append(f"{label}.firmware.restart 必须是布尔值")
+        emu = e.get("emulation")
+        limitations = []
+        if not isinstance(emu, dict):
+            errs.append(f"{label}.emulation 必须是对象（mode/arch/limitations）")
+        else:
+            mode = emu.get("mode")
+            if mode not in ("qemu-user", "qemu-system", "native"):
+                errs.append(f"{label}.emulation.mode 必须是 qemu-user|qemu-system|native（实际 {mode!r}）")
+            if not _nonempty_str(emu.get("arch")):
+                errs.append(f"{label}.emulation.arch 必须是非空字符串")
+            lims = emu.get("limitations")
+            if not isinstance(lims, list) or any(not _nonempty_str(x) for x in lims):
+                errs.append(f"{label}.emulation.limitations 必须是字符串数组（必须如实列出仿真缺口）")
+                lims = []
+            limitations = lims
+            if fidelity == "rootfs-userspace":
+                if mode not in ("qemu-user", "native"):
+                    errs.append(f"{label}.emulation.mode 与 fidelity=rootfs-userspace 不符（应为 qemu-user 或 native）")
+                if not lims:
+                    errs.append(f"{label}.emulation.limitations 在 rootfs-userspace 下不能为空（必须列出内核/硬件等缺口）")
+            elif fidelity == "system-emulated" and mode != "qemu-system":
+                errs.append(f"{label}.emulation.mode 与 fidelity=system-emulated 不符（应为 qemu-system）")
+        raw_checks = e.get("checks")
+        check_names = []
+        if not isinstance(raw_checks, list) or not raw_checks:
+            errs.append(f"{label}.checks 必须是非空探测数组（至少一条 http/tcp 探测）")
+            raw_checks = []
+        else:
+            seen_names = set()
+            for j, c in enumerate(raw_checks):
+                info = _validate_probe(c, f"{label}.checks[{j}]", errs, seen_names)
+                if info and info.get("name"):
+                    check_names.append(info["name"])
+        if require_verification:
+            _validate_verification(e, label, errs, digest, raw_checks, check_names, fw)
+    return {
+        "role": role,
+        "tag": tag,
+        "digest": digest if digest_ok else None,
+        "fidelity": fidelity,
+        "tar_sha256": tar_info[0] if tar_info else None,
+        "tar_bytes": tar_info[1] if tar_info else None,
+        "raw": e,
+        "is_firmware": role == "firmware",
+    }
+
+
+def _validate_images_spec(m, errs):
+    """Normalize legacy image / images[] and validate entries. Returns infos list."""
+    infos = []
+    has_images_key = "images" in m and m.get("images") is not None
+    legacy = m.get("image")
+    raw_list = None
+    if has_images_key:
+        raw_list = m.get("images")
+        if not isinstance(raw_list, list) or not raw_list:
+            errs.append("images 必须是非空数组")
+            raw_list = []
+        for i, e in enumerate(raw_list):
+            info = _validate_image_object(e, f"images[{i}]", errs, True)
+            if info:
+                infos.append(info)
+        if legacy is not None:
+            if not isinstance(legacy, dict):
+                errs.append("image 必须是对象（含 tag/digest）")
+            elif not any(
+                    e.get("tag") == legacy.get("tag") and e.get("digest") == legacy.get("digest")
+                    for e in raw_list if isinstance(e, dict)):
+                errs.append("同时存在 image 与 images 时，image 必须与 images 中某项的 tag/digest 一致")
+    else:
+        if not isinstance(legacy, dict):
+            errs.append("image 必须是对象（含 tag/digest），或多镜像使用非空 images 数组")
+        else:
+            info = _validate_image_object(legacy, "image", errs, False)
+            if info:
+                infos.append(info)
+    roles = [i.get("role") for i in infos]
+    if len(roles) != len(set(roles)):
+        errs.append("images 的 role 不能重复（repro / firmware 各最多一个）")
+    return infos
+
+
+def _validate_tar_delivery(root_abs, infos, errs):
+    """Bind declared tar_sha256/tar_bytes to top-level *.tar files; reject unregistered tar."""
+    declared = []
+    for info in infos:
+        if info.get("tar_sha256") and info.get("tar_bytes"):
+            declared.append((info.get("role", "?"), info["tar_sha256"], info["tar_bytes"]))
+    tars = []
+    try:
+        entries = sorted(os.listdir(root_abs))
+    except OSError:
+        entries = []
+    for fn in entries:
+        p = os.path.join(root_abs, fn)
+        if not fn.endswith(".tar"):
+            continue
+        if os.path.islink(p):
+            errs.append(f"顶层 tar 不能是符号链接: {fn}")
+            continue
+        if not os.path.isfile(p):
+            continue
+        tars.append(fn)
+    computed = {}
+    for fn in tars:
+        p = os.path.join(root_abs, fn)
+        try:
+            computed[fn] = (sha256_file(p), os.path.getsize(p))
+        except OSError as e:
+            errs.append(f"无法读取顶层 tar {fn}: {e}")
+    for role, sha, nbytes in declared:
+        matches = [fn for fn, (h, b) in computed.items() if h == sha and b == nbytes]
+        if not matches:
+            # Distinguish size mismatch for clearer diagnosis.
+            same_sha = [fn for fn, (h, _) in computed.items() if h == sha]
+            if same_sha:
+                errs.append(f"镜像 role={role} 声明的 tar_bytes={nbytes} 与实际 {same_sha[0]} 大小不一致")
+            else:
+                errs.append(f"镜像 role={role} 声明的 tar 未在项目根找到（sha256={sha}, bytes={nbytes}）")
+    for fn, (h, b) in computed.items():
+        if not any(h == sha and b == nbytes for _, sha, nbytes in declared):
+            errs.append(f"顶层 tar {fn} 未在 MANIFEST 登记（tar_sha256 不匹配任何镜像）")
+
+
+def _validate_firmware_md(root_abs, infos, errs):
+    if not any(i.get("is_firmware") for i in infos):
+        return
+    fp = os.path.join(root_abs, "FIRMWARE.md")
+    if not os.path.isfile(fp):
+        errs.append("固件镜像项目必须提供顶层 FIRMWARE.md（固件来源/仿真方式/改动集/已知偏差/验证方式）")
+        return
+    try:
+        txt = open(fp, encoding="utf-8", errors="replace").read()
+    except OSError as e:
+        errs.append(f"无法读取 FIRMWARE.md: {e}")
+        return
+    if not txt.strip():
+        errs.append("FIRMWARE.md 不能为空")
+    elif _has_ph(txt, FIRMWARE_MD_PLACEHOLDERS):
+        errs.append("FIRMWARE.md 仍含模板占位符")
 
 
 def gate_cmd(argv):
@@ -252,7 +565,7 @@ def gate_cmd(argv):
                         doc_paths.append(os.path.join(dirpath, fn))
     for p in sorted(set(doc_paths)):
         bn = os.path.basename(p)
-        if bn in ("README.md", "INDEX.md", "LICENSE.md", "CHANGELOG.md"):
+        if bn in ("README.md", "INDEX.md", "LICENSE.md", "CHANGELOG.md", "FIRMWARE.md"):
             continue
         if not ID_RE.search(bn):
             err(f"✗ 文档文件名缺 ID: {_rel(root_abs, p)}")
@@ -263,7 +576,7 @@ def gate_cmd(argv):
         bad = 1
 
     # 5) MANIFEST schema
-    print("== [5/9] MANIFEST.json 契约（schema / 镜像 digest / 三态 / evidence / nonce）==")
+    print("== [5/9] MANIFEST.json 契约（镜像角色/固件溯源与校验/tar / 三态 / evidence / nonce）==")
     mp = os.path.join(root_abs, "MANIFEST.json")
     m = None
     manifest_err = None
@@ -293,17 +606,20 @@ def gate_cmd(argv):
                 errs.append(f"{key} 必须是非空字符串")
             elif _has_ph(v, PLACEHOLDERS_5):
                 errs.append(f"{key} 仍是模板占位符: {v!r}")
-        img = m.get("image")
-        if not isinstance(img, dict):
-            errs.append("image 必须是对象（含 tag/digest）")
-        else:
-            digest = img.get("digest")
-            if not isinstance(digest, str) or not re.match(r"^sha256:[0-9a-f]{64}$", digest):
-                errs.append(f"image.digest 必须是 sha256:<64 位小写 hex>（实际 {digest!r}）")
-        cves = m.get("cves")
-        if not isinstance(cves, list) or not cves:
-            errs.append("cves 必须是非空数组")
+        images_infos = _validate_images_spec(m, errs)
+        has_firmware = any(i.get("is_firmware") for i in images_infos)
+        digests = {i["digest"] for i in images_infos if i.get("digest")}
+        tar_declared = any(i.get("tar_sha256") for i in images_infos)
+        need_bind = len(images_infos) > 1 or has_firmware or tar_declared
+        raw_cves = m.get("cves")
+        if not isinstance(raw_cves, list):
+            errs.append("cves 必须是数组")
             cves = []
+        elif not raw_cves and not has_firmware:
+            errs.append("cves 必须是非空数组（纯镜像交付仅允许已登记的 firmware 镜像并完成 firmware-verify）")
+            cves = []
+        else:
+            cves = raw_cves
         seen = set()
         counts = {"PASS": 0, "FAIL": 0, "UNVERIFIED": 0}
         for i, c in enumerate(cves):
@@ -332,6 +648,12 @@ def gate_cmd(argv):
                 errs.append(f"{cid}: evidence 必须是非空字符串（一句话证据）")
             elif _has_ph(ev, PLACEHOLDERS_5):
                 errs.append(f"{cid}: evidence 仍是模板/骨架占位符: {ev!r}")
+            vo = c.get("verified_on")
+            if vo is not None:
+                if not isinstance(vo, str) or vo not in digests:
+                    errs.append(f"{cid}: verified_on 必须匹配某个镜像 digest（实际 {vo!r}）")
+            elif need_bind:
+                errs.append(f"{cid}: 多镜像/固件镜像/声明 tar 的镜像项目必须登记 verified_on=<对应镜像 digest>")
             if v == "PASS":
                 va = c.get("verified_at")
                 if not isinstance(va, str) or not re.match(r"^\d{4}-\d{2}-\d{2}([T ].*)?$", va):
@@ -339,12 +661,19 @@ def gate_cmd(argv):
                 nonce = c.get("nonce")
                 if not isinstance(nonce, str) or not re.match(r"^[A-Za-z0-9._-]{8,128}$", nonce):
                     errs.append(f"{cid}: PASS 必须登记 nonce（8-128 位 [A-Za-z0-9._-]，用于把 PCAP 绑定到本次运行）")
+        _validate_firmware_md(root_abs, images_infos, errs)
+        _validate_tar_delivery(root_abs, images_infos, errs)
         for e in errs:
             err("✗ " + e)
         if errs:
             bad = 1
         else:
-            print(f"  ok — {len(cves)} 条: PASS={counts['PASS']} FAIL={counts['FAIL']} UNVERIFIED={counts['UNVERIFIED']}")
+            img_desc = ", ".join(
+                "{}:{}".format(i.get("role", "?"), str(i.get("digest", ""))[7:19] + "…")
+                for i in images_infos
+            )
+            print(f"  ok — images={len(images_infos)} ({img_desc}), "
+                  f"cves={len(cves)}: PASS={counts['PASS']} FAIL={counts['FAIL']} UNVERIFIED={counts['UNVERIFIED']}")
 
     # 6) triple consistency
     print("== [6/9] 每条 CVE 的 POC/PCAP/报告与 MANIFEST 一致（PASS 必须三件套齐全）==")
@@ -573,7 +902,7 @@ def gate_cmd(argv):
         bad = 1
 
     # 9) cleanliness
-    print("== [9/9] 交付目录清洁（只保留 PCAP/POC/文档/清单；无隐藏项 / .log / .pcap.sha256）==")
+    print("== [9/9] 交付目录清洁（只保留 PCAP/POC/文档/清单/镜像 tar；无隐藏项 / .log / .pcap.sha256 / .tar.sha256）==")
     bad9 = 0
     for p in _walk_files(root_abs):
         relp = _rel(root_abs, p)
@@ -589,12 +918,12 @@ def gate_cmd(argv):
         p = os.path.join(root_abs, e)
         if os.path.isdir(p) and e in allowed_top_dirs:
             continue
-        if os.path.isfile(p) and (e.endswith(".md") or e in ("SHA256SUMS", "MANIFEST.json")):
+        if os.path.isfile(p) and (e.endswith(".md") or e.endswith(".tar") or e in ("SHA256SUMS", "MANIFEST.json")):
             continue
         if e.startswith("."):
             err(f"✗ 隐藏项不得留在交付目录: {e} — 用 clean-delivery.sh 归档")
         else:
-            err(f"✗ 非交付物残留: {e} — 只保留 PCAP/POC/文档；用 clean-delivery.sh 归档")
+            err(f"✗ 非交付物残留: {e} — 只保留 PCAP/POC/文档/清单/已登记的镜像 tar；用 clean-delivery.sh 归档")
         bad9 = 1
     ev = os.path.join(root_abs, "evidence")
     if os.path.isdir(ev):
@@ -661,8 +990,8 @@ def preflight_cmd(argv):
     profile = args.profile
     if profile in ("repro", "full"):
         profile = "repro"
-    elif profile != "image":
-        err("✗ --profile 必须是 repro|image|full")
+    elif profile not in ("image", "firmware"):
+        err("✗ --profile 必须是 repro|image|firmware|full")
         return EX_USAGE
 
     fails = 0
@@ -782,9 +1111,29 @@ def preflight_cmd(argv):
         else:
             row("warn", "tshark", "未安装（capture-pcap --summary / gettoken 不可用）")
     else:
-        row("skip", "dumpcap", "profile=image：不需要")
-        row("skip", "capinfos", "profile=image：不需要")
-        row("skip", "tshark", "profile=image：不需要")
+        row("skip", "dumpcap", f"profile={profile}：不需要")
+        row("skip", "capinfos", f"profile={profile}：不需要")
+        row("skip", "tshark", f"profile={profile}：不需要")
+
+    if profile == "firmware":
+        fw_tools = [c for c in ("unsquashfs", "7z", "binwalk", "sasquatch",
+                                "ubireader_extract_images", "ubireader_extract_files")
+                    if _have(c)]
+        if fw_tools:
+            row("ok", "firmware-tools", "解包工具可用: " + ", ".join(fw_tools))
+        else:
+            row("warn", "firmware-tools",
+                "未发现固件解包工具（可在 builder 容器内安装 unsquashfs/binwalk/ubireader）")
+        qemus = [c for c in ("qemu-arm-static", "qemu-aarch64-static",
+                             "qemu-mips-static", "qemu-mipsel-static",
+                             "qemu-mips64-static", "qemu-mips64el-static",
+                             "qemu-arm", "qemu-aarch64")
+                 if _have(c)]
+        if qemus:
+            row("ok", "qemu-user", "可用: " + ", ".join(qemus))
+        else:
+            row("warn", "qemu-user",
+                "未发现 qemu-user 模拟器（rootfs-userspace 需 qemu-*-static，可 COPY 进镜像；不要依赖宿主 binfmt）")
 
     if _have("sudo") and _run_timeout(["timeout", "5", "sudo", "-n", "true"], 7):
         row("ok", "sudo", "免密可用")
@@ -964,6 +1313,19 @@ def _derive_title(report_path):
     return fallback
 
 
+def _primary_image_digest(m):
+    """Default verified_on only when unambiguous (single image); multi-image must set it explicitly."""
+    imgs = m.get("images")
+    if isinstance(imgs, list):
+        if len(imgs) == 1 and isinstance(imgs[0], dict) and isinstance(imgs[0].get("digest"), str):
+            return imgs[0].get("digest")
+        return None
+    img = m.get("image")
+    if isinstance(img, dict) and isinstance(img.get("digest"), str):
+        return img.get("digest")
+    return None
+
+
 def merge_manifest_entry(root, cve, verdict, detail="", poc="", pcap="",
                          pcap_sha="", pcap_packets="", report="", nonce="",
                          title="", discovered_from=""):
@@ -1010,6 +1372,10 @@ def merge_manifest_entry(root, cve, verdict, detail="", poc="", pcap="",
                 entry["title"] = derived
         if discovered_from:
             entry["discovered_from"] = discovered_from
+        if not entry.get("verified_on"):
+            vd = _primary_image_digest(m)
+            if vd:
+                entry["verified_on"] = vd
         if verdict == "PASS":
             entry["verified_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
             entry["nonce"] = nonce
@@ -2033,7 +2399,8 @@ def status_cmd(argv):
 def _clean_allowed(e):
     if e in ("poc", "evidence", "docs", "report", "reports", "analysis"):
         return True
-    return e.endswith(".md") or e in ("SHA256SUMS", "MANIFEST.json")
+    return (e.endswith(".md") or e.endswith(".tar")
+            or e in ("SHA256SUMS", "MANIFEST.json"))
 
 
 def clean_delivery_cmd(argv):
@@ -2636,6 +3003,392 @@ def repro_verify_cmd(argv):
 
 
 # ---------------------------------------------------------------------------
+# firmware-verify / register-image
+# ---------------------------------------------------------------------------
+
+def _image_candidates(m):
+    imgs = m.get("images")
+    if isinstance(imgs, list):
+        return [e for e in imgs if isinstance(e, dict)], True
+    img = m.get("image")
+    if isinstance(img, dict):
+        return [img], False
+    return [], False
+
+
+def register_image_cmd(argv):
+    """Atomically bind an exported tar (sha256/bytes) to a manifest image entry."""
+    ap = argparse.ArgumentParser(prog="vulctl.py register-image")
+    ap.add_argument("--project", required=True)
+    ap.add_argument("--role", default="")
+    ap.add_argument("--tag", default="")
+    ap.add_argument("--digest", required=True)
+    ap.add_argument("--tar-sha256", dest="tar_sha", required=True)
+    ap.add_argument("--tar-bytes", dest="tar_bytes", type=int, required=True)
+    args = ap.parse_args(argv)
+    if not re.match(r"^sha256:[0-9a-f]{64}$", args.digest):
+        err(f"✗ digest 必须是 sha256:<64 位小写 hex>: {args.digest!r}")
+        return EX_USAGE
+    if not HEX64_RE.match(args.tar_sha):
+        err(f"✗ --tar-sha256 必须是 64 位小写 hex: {args.tar_sha!r}")
+        return EX_USAGE
+    if args.tar_bytes <= 0:
+        err("✗ --tar-bytes 必须为正整数")
+        return EX_USAGE
+    root = os.path.abspath(args.project)
+    mp = os.path.join(root, "MANIFEST.json")
+    if not os.path.isfile(mp):
+        err(f"✗ 缺少 {mp}（先写 MANIFEST.json，再导出 tar）")
+        return EX_FAIL
+    role = args.role.strip()
+    fd = _lock_for(mp)
+    try:
+        try:
+            with open(mp, encoding="utf-8") as f:
+                m = json.load(f)
+        except Exception as e:
+            err(f"✗ MANIFEST.json 解析失败: {e}")
+            return EX_FAIL
+        if not isinstance(m, dict) or m.get("schema") != 1:
+            err("✗ MANIFEST.json 不是 schema=1 的对象")
+            return EX_FAIL
+        entries, is_array = _image_candidates(m)
+        if is_array:
+            if not role:
+                role = "repro"
+            if role not in IMAGE_ROLES:
+                err(f"✗ --role 必须是 repro 或 firmware: {role!r}")
+                return EX_USAGE
+            target = next((e for e in entries if e.get("role") == role), None)
+            if target is None:
+                err(f"✗ MANIFEST images 中没有 role={role} 的镜像条目；请先声明该角色及字段")
+                return EX_FAIL
+            old_tag, old_digest = target.get("tag"), target.get("digest")
+            if args.tag:
+                target["tag"] = args.tag
+            target["digest"] = args.digest
+            target["tar_sha256"] = args.tar_sha
+            target["tar_bytes"] = args.tar_bytes
+            legacy = m.get("image")
+            if isinstance(legacy, dict):
+                lrole = legacy.get("role", "repro")
+                if ((legacy.get("tag"), legacy.get("digest")) == (old_tag, old_digest)
+                        or (lrole == role and legacy.get("digest") == old_digest)):
+                    if args.tag:
+                        legacy["tag"] = args.tag
+                    legacy["digest"] = args.digest
+                    legacy["tar_sha256"] = args.tar_sha
+                    legacy["tar_bytes"] = args.tar_bytes
+        else:
+            target = m.get("image")
+            if not isinstance(target, dict):
+                err("✗ MANIFEST.json 缺少 image 对象（或多镜像请先声明 images 数组）")
+                return EX_FAIL
+            existing_role = target.get("role", "repro")
+            if role and role != existing_role:
+                err(f"✗ MANIFEST 单镜像 role={existing_role}，无法登记 role={role}；多镜像请使用 images 数组")
+                return EX_FAIL
+            if args.tag:
+                target["tag"] = args.tag
+            target["digest"] = args.digest
+            target["tar_sha256"] = args.tar_sha
+            target["tar_bytes"] = args.tar_bytes
+        try:
+            _atomic_write(mp, json.dumps(m, ensure_ascii=False, indent=2) + "\n")
+        except OSError as e:
+            err(f"✗ 写入 MANIFEST.json 失败: {e}")
+            return EX_FAIL
+        err(f"manifest image updated: role={role or target.get('role', 'repro')} "
+            f"digest={args.digest} tar_sha256={args.tar_sha} tar_bytes={args.tar_bytes}")
+        return EX_OK
+    finally:
+        _unlock(fd)
+
+
+def firmware_verify_cmd(argv):
+    """Run manifest-defined HTTP/TCP probes against a firmware image and bind results to its digest."""
+    ap = argparse.ArgumentParser(prog="firmware-verify.sh")
+    ap.add_argument("image")
+    ap.add_argument("--project", default=".")
+    ap.add_argument("--role", default="firmware")
+    ap.add_argument("--wait", type=int, default=60)
+    ap.add_argument("--keep", action="store_true")
+    ap.add_argument("--update-manifest", action="store_true")
+    ap.add_argument("--json", action="store_true")
+    args = ap.parse_args(argv)
+    if args.wait < 0:
+        err("✗ --wait 必须是非负整数")
+        return EX_USAGE
+    if args.role != "firmware":
+        err("✗ firmware-verify 只支持 --role firmware")
+        return EX_USAGE
+
+    root = os.path.abspath(args.project)
+    mp = os.path.join(root, "MANIFEST.json")
+    if not os.path.isfile(mp):
+        err(f"✗ 缺少 {mp}")
+        return EX_FAIL
+    try:
+        with open(mp, encoding="utf-8") as f:
+            m = json.load(f)
+    except Exception as e:
+        err(f"✗ MANIFEST.json 解析失败: {e}")
+        return EX_FAIL
+    if not isinstance(m, dict) or m.get("schema") != 1:
+        err("✗ MANIFEST.json 不是 schema=1 的对象")
+        return EX_FAIL
+    entries, is_array = _image_candidates(m)
+    matches = [e for e in entries
+               if (e.get("role") if is_array else e.get("role", "repro")) == "firmware"]
+    if len(matches) != 1:
+        err(f"✗ MANIFEST 中 role=firmware 的镜像条目必须恰好 1 个（实际 {len(matches)}）")
+        return EX_FAIL
+    entry = matches[0]
+    val_errs = []
+    _validate_image_object(entry, "image", val_errs, is_array, require_verification=False)
+    if val_errs:
+        for e in val_errs:
+            err("✗ " + e)
+        return EX_FAIL
+    checks = entry.get("checks") or []
+    fw = entry.get("firmware") or {}
+    digest = entry.get("digest")
+
+    def emit_fail(msg, code=EX_FAIL, results=None, logs=""):
+        if args.json:
+            print(json.dumps({
+                "ok": False, "image": args.image, "error": msg,
+                "results": results or [],
+            }, ensure_ascii=False, indent=2))
+        else:
+            err(f"✗ {msg}")
+            if logs:
+                for ln in logs.splitlines()[-10:]:
+                    err("  " + ln)
+            for r in (results or []):
+                if not r.get("ok"):
+                    err(f"  [FAIL] {r.get('name')}: {r.get('observed')}")
+            print(f"FIRMWARE_VERIFY: FAIL {msg}")
+        return code
+
+    if not shutil.which("docker"):
+        return emit_fail("缺少 docker", EX_ENV)
+    if any(c.get("protocol") == "http" for c in checks) and not shutil.which("curl"):
+        return emit_fail("缺少 curl", EX_ENV)
+
+    try:
+        r = subprocess.run(
+            ["docker", "image", "inspect", args.image, "--format", "{{.Id}}"],
+            capture_output=True, text=True, timeout=15)
+    except Exception as e:
+        return emit_fail(f"docker image inspect 失败: {e}", EX_ENV)
+    if r.returncode != 0 or not r.stdout.strip():
+        return emit_fail(f"镜像不存在或无法 inspect: {args.image}")
+    actual_id = r.stdout.strip()
+    if actual_id.lower() != str(digest).lower():
+        return emit_fail(
+            f"镜像 ID 与 MANIFEST digest 不一致（防止旧验证挂到新镜像）: "
+            f"actual={actual_id} manifest={digest}")
+
+    def host_port(cname, cport):
+        try:
+            pr = subprocess.run(["docker", "port", cname, f"{cport}/tcp"],
+                                capture_output=True, text=True, timeout=5)
+        except Exception:
+            return None
+        if pr.returncode != 0:
+            return None
+        line = next((ln for ln in pr.stdout.splitlines() if ln.strip()), "")
+        mm = re.search(r":(\d+)\s*$", line)
+        return int(mm.group(1)) if mm else None
+
+    def container_alive(cname):
+        try:
+            ps = subprocess.run(["docker", "ps", "--format", "{{.Names}}"],
+                                capture_output=True, text=True, timeout=5)
+        except Exception:
+            return False
+        return cname in [ln.strip() for ln in ps.stdout.splitlines()]
+
+    def container_logs(cname):
+        try:
+            lr = subprocess.run(["docker", "logs", cname],
+                                capture_output=True, text=True, timeout=10)
+            return (lr.stdout or "") + (lr.stderr or "")
+        except Exception:
+            return ""
+
+    def run_probe(cname, c):
+        proto = c.get("protocol")
+        cport = c.get("port")
+        hp = host_port(cname, cport)
+        if hp is None:
+            return False, f"容器端口 {cport}/tcp 未映射"
+        if proto == "tcp":
+            import socket
+            try:
+                sock = socket.create_connection(("127.0.0.1", hp), timeout=2)
+                sock.close()
+                return True, "tcp connect ok"
+            except OSError as e:
+                return False, f"tcp connect failed: {e}"
+        bodyf = tempfile.NamedTemporaryFile(prefix="vul-fw-", delete=False)
+        body_path = bodyf.name
+        bodyf.close()
+        try:
+            cmd = ["curl", "--noproxy", "*", "-sS", "-m", "5",
+                   "-o", body_path, "-w", "%{http_code}"]
+            if c.get("method"):
+                cmd += ["-X", str(c.get("method"))]
+            for hk, hv in (c.get("headers") or {}).items():
+                cmd += ["-H", f"{hk}: {hv}"]
+            if "body" in c:
+                cmd += ["--data-binary", str(c.get("body"))]
+            cmd.append(f"http://127.0.0.1:{hp}{c.get('path', '/')}")
+            try:
+                cr = subprocess.run(cmd, capture_output=True, text=True, timeout=8)
+            except Exception as e:
+                return False, f"curl failed: {e}"
+            if cr.returncode != 0:
+                return False, f"curl rc={cr.returncode} {cr.stderr.strip()[:160]}"
+            code = cr.stdout.strip()
+            expect = c.get("expect_code", 200)
+            if code != str(expect):
+                return False, f"HTTP {code} != 期望 {expect}"
+            try:
+                with open(body_path, "rb") as bf:
+                    body = bf.read().decode("utf-8", "replace")
+            except OSError:
+                body = ""
+            if "expect_body" in c and c["expect_body"] not in body:
+                return False, f"响应缺少期望内容 {c['expect_body']!r}"
+            return True, f"HTTP {code}"
+        finally:
+            try:
+                os.unlink(body_path)
+            except OSError:
+                pass
+
+    def probe_all(cname):
+        results = []
+        all_ok = True
+        for c in checks:
+            ok, obs = run_probe(cname, c)
+            results.append({
+                "name": c.get("name"),
+                "ok": bool(ok),
+                "protocol": c.get("protocol"),
+                "port": c.get("port"),
+                "observed": str(obs)[:240],
+            })
+            if not ok:
+                all_ok = False
+        return all_ok, results
+
+    def wait_ready(cname, wait_s):
+        deadline = time.monotonic() + max(0, wait_s)
+        last = []
+        while True:
+            if not container_alive(cname):
+                return False, last, "容器已退出", container_logs(cname)
+            all_ok, last = probe_all(cname)
+            if all_ok:
+                return True, last, "", ""
+            if time.monotonic() >= deadline:
+                return False, last, f"{wait_s}s 内探测未全部通过", ""
+            time.sleep(0.2)
+
+    cname = f"firmware-verify-{os.getpid()}-{int(time.time())}"
+    started = False
+    try:
+        try:
+            rr = subprocess.run(
+                ["docker", "run", "-itdP", "--name", cname, args.image],
+                capture_output=True, text=True, timeout=60)
+        except Exception as e:
+            return emit_fail(f"docker run 失败: {e}", EX_ENV)
+        if rr.returncode != 0:
+            return emit_fail(f"docker run 失败: {(rr.stderr or rr.stdout).strip()[:240]}")
+        started = True
+        ok, results, why, logs = wait_ready(cname, args.wait)
+        if not ok:
+            return emit_fail(f"探测失败：{why}", EX_FAIL, results, logs)
+        restart_ok = None
+        if fw.get("restart") is True:
+            try:
+                rs = subprocess.run(["docker", "restart", cname],
+                                    capture_output=True, text=True, timeout=60)
+            except Exception as e:
+                return emit_fail(f"docker restart 失败: {e}", EX_FAIL, results)
+            if rs.returncode != 0:
+                return emit_fail(f"docker restart 失败: {(rs.stderr or '').strip()[:160]}",
+                                 EX_FAIL, results)
+            ok2, results2, why2, logs2 = wait_ready(cname, args.wait)
+            if not ok2:
+                return emit_fail(f"重启后探测失败：{why2}", EX_FAIL, results2, logs2)
+            restart_ok = True
+            results = results2
+
+        updated = False
+        if args.update_manifest:
+            fd = _lock_for(mp)
+            try:
+                try:
+                    with open(mp, encoding="utf-8") as f:
+                        m2 = json.load(f)
+                except Exception as e:
+                    return emit_fail(f"回写前读取 MANIFEST.json 失败: {e}", EX_FAIL, results)
+                entries2, is_array2 = _image_candidates(m2)
+                target = next((e for e in entries2
+                               if (e.get("role") if is_array2 else e.get("role", "repro")) == "firmware"),
+                              None)
+                if target is None or target.get("digest") != digest:
+                    return emit_fail("回写 MANIFEST 失败：firmware 镜像条目缺失或 digest 已变化", EX_FAIL, results)
+                ver = {
+                    "ok": True,
+                    "image_digest": digest,
+                    "verified_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    "checks_total": len(checks),
+                    "checks_passed": len(checks),
+                    "results": results,
+                }
+                if restart_ok:
+                    ver["restart_ok"] = True
+                target["verification"] = ver
+                try:
+                    _atomic_write(mp, json.dumps(m2, ensure_ascii=False, indent=2) + "\n")
+                except OSError as e:
+                    return emit_fail(f"写入 MANIFEST.json 失败: {e}", EX_FAIL, results)
+                updated = True
+            finally:
+                _unlock(fd)
+
+        if args.json:
+            print(json.dumps({
+                "ok": True,
+                "image": args.image,
+                "digest": digest,
+                "checks_total": len(checks),
+                "checks_passed": len(checks),
+                "results": results,
+                "restart_ok": restart_ok,
+                "manifest_updated": updated,
+            }, ensure_ascii=False, indent=2))
+        else:
+            for r in results:
+                print(f"  [ok] {r['name']}: {r['observed']}")
+            if restart_ok:
+                print("  [ok] restart: 重启后探测通过")
+            print(f"FIRMWARE_VERIFY: PASS checks={len(checks)}"
+                  + (" manifest=updated" if updated else ""))
+        return EX_OK
+    finally:
+        if started and not args.keep:
+            subprocess.run(["docker", "rm", "-f", cname],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+# ---------------------------------------------------------------------------
 # CLI wiring
 # ---------------------------------------------------------------------------
 
@@ -2643,7 +3396,8 @@ def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     if not argv:
         err("usage: vulctl.py <gate|preflight|merge-entry|merge-evidence|"
-            "evidence-archive|capture-stop|status|clean-delivery|batch|repro-verify>")
+            "evidence-archive|capture-stop|status|clean-delivery|batch|repro-verify|"
+            "firmware-verify|register-image>")
         return EX_USAGE
     cmd, rest = argv[0], argv[1:]
     if cmd in ("-h", "--help"):
@@ -2669,6 +3423,10 @@ def main(argv=None):
         return batch_cmd(rest)
     if cmd == "repro-verify":
         return repro_verify_cmd(rest)
+    if cmd == "firmware-verify":
+        return firmware_verify_cmd(rest)
+    if cmd == "register-image":
+        return register_image_cmd(rest)
     err(f"unknown command: {cmd}")
     return EX_USAGE
 

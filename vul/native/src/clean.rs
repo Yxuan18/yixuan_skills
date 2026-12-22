@@ -20,7 +20,7 @@ fn clean_allowed(name: &str) -> bool {
     ) {
         return true;
     }
-    name.ends_with(".md") || name == "SHA256SUMS" || name == "MANIFEST.json"
+    name.ends_with(".md") || name.ends_with(".tar") || name == "SHA256SUMS" || name == "MANIFEST.json"
 }
 
 fn copy_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {

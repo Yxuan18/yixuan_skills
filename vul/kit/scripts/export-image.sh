@@ -1,10 +1,14 @@
 #!/bin/bash
-# usage: export-image.sh <image> [输出目录] [包名] [--help]
+# usage: export-image.sh <image> [输出目录] [包名] [--manifest DIR] [--role repro|firmware] [--no-sidecar|--sidecar] [--help]
 #
-# 把镜像打包成 tar + sha256，并做回环校验：保存时流式算 sha256 → docker load（tar 校验）→ 镜像 ID 一致。
-# 默认包名：<仓库路径>-<tag 去点>.tar（例：<prefix>/cmseasy:7.7.7 → <prefix>-cmseasy-777.tar）
+# 把镜像打包成 tar（原子发布）并做回环校验：保存到临时文件时流式计算 sha256 → docker load（tar 校验）
+# → 镜像 ID 一致 → rename 到最终 tar。失败不会覆盖旧 tar，也不会留下半成品。
+# 包名默认：<仓库路径>-<tag 去点>；显式包名只允许字母数字 ._-（防止路径穿越）。
+# 输出目录默认当前目录（$PWD）；交付用请传项目根，让 tar 与 MANIFEST 一起过门禁。
 # 镜像名前缀约定由配置 image_prefix 控制（默认 topsec）；不符只警告。
-# 输出目录默认 ${HOME}。已存在的 tar 会被覆盖。
+# --manifest DIR：导出成功后原子回写 MANIFEST.json 的镜像 digest/tar_sha256/tar_bytes
+#                （默认不写 .tar.sha256 伴生文件；校验和以 MANIFEST 为准；可用 --sidecar 强制写）。
+# --no-sidecar：不写 <tar>.sha256（交付目录只允许 tar，不允许 .tar.sha256 残留）。
 #
 # 退出码：0 PASS；1 FAIL；2 用法错误；3 环境缺依赖
 # 哨兵：EXPORT_IMAGE: PASS|FAIL
@@ -12,21 +16,53 @@ set -uo pipefail
 SELF_DIR=$(cd "$(dirname "$0")" && pwd)
 . "$SELF_DIR/lib.sh"
 
-if [ "${1:-}" = "--help" ] || [ "${1:-}" = "-h" ]; then
-  usage_from_header "$0"
-  exit "$EX_OK"
-fi
+IMAGE=""
+OUTDIR=""
+NAME=""
+MANIFEST_DIR=""
+ROLE=""
+WRITE_SHA=1
+SIDECAR_EXPLICIT=0
+POS=0
 
-IMAGE="${1:-}"
-OUTDIR="${2:-$HOME}"
-NAME="${3:-}"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --help|-h) usage_from_header "$0"; exit "$EX_OK" ;;
+    --manifest)
+      [ $# -ge 2 ] || { err "--manifest 需要一个目录参数"; exit "$EX_USAGE"; }
+      MANIFEST_DIR="${2:-}"; shift 2 ;;
+    --role)
+      [ $# -ge 2 ] || { err "--role 需要 repro 或 firmware"; exit "$EX_USAGE"; }
+      ROLE="${2:-}"; shift 2 ;;
+    --no-sidecar) WRITE_SHA=0; SIDECAR_EXPLICIT=1; shift ;;
+    --sidecar) WRITE_SHA=1; SIDECAR_EXPLICIT=1; shift ;;
+    -*) err "未知参数: $1"; exit "$EX_USAGE" ;;
+    *)
+      POS=$((POS + 1))
+      case "$POS" in
+        1) IMAGE="$1" ;;
+        2) OUTDIR="$1" ;;
+        3) NAME="$1" ;;
+        *) err "多余参数: $1"; exit "$EX_USAGE" ;;
+      esac
+      shift ;;
+  esac
+done
 
 if [ -z "$IMAGE" ]; then
   usage_from_header "$0" >&2
   exit "$EX_USAGE"
 fi
+if [ -z "$OUTDIR" ]; then OUTDIR="$PWD"; fi
+if [ -n "$ROLE" ]; then
+  case "$ROLE" in repro|firmware) ;; *) err "--role 必须是 repro 或 firmware: $ROLE"; exit "$EX_USAGE" ;; esac
+fi
+if [ -n "$MANIFEST_DIR" ] && [ "$SIDECAR_EXPLICIT" -eq 0 ]; then
+  WRITE_SHA=0
+fi
 
 require_cmd docker sha256sum tee tar || exit "$EX_ENV"
+if [ -n "$MANIFEST_DIR" ]; then require_cmd python3 || exit "$EX_ENV"; fi
 
 # One inspect call for existence + Id + RepoTags + Size.
 INSPECT_FMT='{{.Id}}|{{if .RepoTags}}{{index .RepoTags 0}}{{end}}|{{.Size}}'
@@ -51,18 +87,40 @@ if [ -z "$NAME" ]; then
   NAME="${local_repo}-$(printf '%s' "$local_tag" | tr -d '.')"
 fi
 
-TAR="$OUTDIR/$NAME.tar"
-SHA="$TAR.sha256"
+case "$NAME" in
+  ''|.*|*/*|*\\*|*..*)
+    err "✗ 非法包名（只允许字母数字 ._-，不得含路径/..）: $NAME"
+    exit "$EX_USAGE" ;;
+esac
+if ! printf '%s' "$NAME" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]*$'; then
+  err "✗ 非法包名（只允许字母数字 ._-，且不能以符号开头）: $NAME"
+  exit "$EX_USAGE"
+fi
 
 mkdir -p "$OUTDIR" || { err "✗ 无法创建输出目录: $OUTDIR"; exit "$EX_ENV"; }
+TAR="$OUTDIR/$NAME.tar"
+SHA="$TAR.sha256"
+TMP_TAR=""
+TMP_SHA=""
+LOAD_LOG=""
+
+cleanup() {
+  [ -n "$TMP_TAR" ] && rm -f "$TMP_TAR" 2>/dev/null || true
+  [ -n "$TMP_SHA" ] && rm -f "$TMP_SHA" 2>/dev/null || true
+  [ -n "$LOAD_LOG" ] && rm -f "$LOAD_LOG" 2>/dev/null || true
+}
+trap cleanup EXIT
+
+TMP_TAR=$(mktemp "$OUTDIR/.${NAME}.tar.tmp.XXXXXX") || { err "✗ 无法创建临时 tar"; echo "EXPORT_IMAGE: FAIL"; exit "$EX_ENV"; }
+LOAD_LOG=$(mktemp) || { err "✗ 无法创建临时日志"; echo "EXPORT_IMAGE: FAIL"; exit "$EX_ENV"; }
 
 SIZE_H=$(numfmt --to=iec "$SIZE" 2>/dev/null || echo "$SIZE")
 
 echo "[export] 镜像: $IMAGE ($SIZE_H)"
 echo "[export] 打包中 -> $TAR"
-# Stream docker save through tee: write tar and hash in one pass (no re-read
+# Stream docker save through tee: write temp tar and hash in one pass (no re-read
 # for checksum). Docker load below validates the tar/image structure.
-if ! HASH=$(docker save "$IMAGE" | tee "$TAR" | sha256sum | awk '{print $1}'); then
+if ! HASH=$(docker save "$IMAGE" | tee "$TMP_TAR" | sha256sum | awk '{print $1}'); then
   err "✗ docker save 失败"
   echo "EXPORT_IMAGE: FAIL"
   exit "$EX_FAIL"
@@ -72,17 +130,12 @@ if [ "${#HASH}" -ne 64 ]; then
   echo "EXPORT_IMAGE: FAIL"
   exit "$EX_FAIL"
 fi
-printf '%s  %s\n' "$HASH" "$(basename "$TAR")" > "$SHA" || {
-  err "✗ 写 sha256 文件失败"
-  echo "EXPORT_IMAGE: FAIL"
-  exit "$EX_FAIL"
-}
+BYTES=$(file_size "$TMP_TAR")
+case "$BYTES" in ''|*[!0-9]*|0) err "✗ tar 大小异常: ${BYTES:-?}"; echo "EXPORT_IMAGE: FAIL"; exit "$EX_FAIL" ;; esac
 
 echo "[export] docker load 验证 ..."
-load_log=$(mktemp)
-if docker load -i "$TAR" >"$load_log" 2>&1; then
-  tail -1 "$load_log"
-  rm -f "$load_log"
+if docker load -i "$TMP_TAR" >"$LOAD_LOG" 2>&1; then
+  tail -1 "$LOAD_LOG"
   LOADED_ID=$(docker image inspect "$REPO" --format '{{.Id}}' 2>/dev/null || true)
   if [ -n "$SRC_ID" ] && [ "$LOADED_ID" != "$SRC_ID" ]; then
     err "✗ docker load 后镜像 ID 不一致（src=$SRC_ID loaded=${LOADED_ID:-<未知>}）"
@@ -92,15 +145,45 @@ if docker load -i "$TAR" >"$load_log" 2>&1; then
   echo "[export] docker load 回环 ID 一致: ${SRC_ID:-<未知>}"
 else
   err "✗ docker load 失败："
-  tail -5 "$load_log" >&2
-  rm -f "$load_log"
+  tail -5 "$LOAD_LOG" >&2
   echo "EXPORT_IMAGE: FAIL"
   exit "$EX_FAIL"
+fi
+rm -f "$LOAD_LOG"; LOAD_LOG=""
+
+# Publish atomically only after the tar passed load + ID checks.
+mv -f "$TMP_TAR" "$TAR" || { err "✗ 发布 tar 失败: $TAR"; echo "EXPORT_IMAGE: FAIL"; exit "$EX_FAIL"; }
+TMP_TAR=""
+
+if [ -n "$MANIFEST_DIR" ]; then
+  if ! python3 "$SELF_DIR/vulctl.py" register-image --project "$MANIFEST_DIR" \
+        --role "$ROLE" --tag "$REPO" --digest "$SRC_ID" \
+        --tar-sha256 "$HASH" --tar-bytes "$BYTES"; then
+    err "✗ 回写 MANIFEST 失败（tar 已生成但未登记；门禁会失败）"
+    echo "EXPORT_IMAGE: FAIL"
+    exit "$EX_FAIL"
+  fi
+fi
+
+if [ "$WRITE_SHA" -eq 1 ]; then
+  TMP_SHA=$(mktemp "$OUTDIR/.${NAME}.sha256.tmp.XXXXXX") || { err "✗ 无法创建临时 sha256 文件"; echo "EXPORT_IMAGE: FAIL"; exit "$EX_FAIL"; }
+  printf '%s  %s\n' "$HASH" "$(basename "$TAR")" > "$TMP_SHA" || {
+    err "✗ 写 sha256 文件失败"
+    echo "EXPORT_IMAGE: FAIL"
+    exit "$EX_FAIL"
+  }
+  mv -f "$TMP_SHA" "$SHA" || { err "✗ 发布 sha256 文件失败"; echo "EXPORT_IMAGE: FAIL"; exit "$EX_FAIL"; }
+  TMP_SHA=""
 fi
 
 echo
 echo "[export] ✓ 完成"
-ls -lh "$TAR" "$SHA"
+if [ "$WRITE_SHA" -eq 1 ]; then
+  ls -lh "$TAR" "$SHA"
+else
+  ls -lh "$TAR"
+  echo "[export] 校验和: tar_sha256=$HASH tar_bytes=${BYTES}（见 MANIFEST.json）"
+fi
 echo "sha256: $HASH"
 echo "EXPORT_IMAGE: PASS"
 exit "$EX_OK"

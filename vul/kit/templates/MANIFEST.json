@@ -4,7 +4,8 @@
   "version": "<版本>",
   "image": {
     "tag": "<标签>",
-    "digest": "sha256:<64 位小写 hex；docker image inspect --format '{{.Id}}' 或 RepoDigests>"
+    "digest": "sha256:<64 位小写 hex；docker image inspect --format '{{.Id}}' 或 RepoDigests>",
+    "role": "repro"
   },
   "cves": [
     {

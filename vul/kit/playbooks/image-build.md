@@ -4,6 +4,9 @@
 `$KIT` = 本 kit 目录 = `${CLAUDE_PLUGIN_ROOT}/kit`（插件 `vul`）。
 开始前跑 `bash "$KIT/scripts/config.sh" show`，用配置里的 `image_prefix`、`registry_mirror`。
 
+> 若用户要的是**完整固件**、不是仅供漏洞复现、像真机/固件仿真（squashfs rootfs、qemu-user/chroot、
+> 真实 Web/JNAP 服务），改走 `playbooks/firmware-image.md`。本 playbook 只覆盖最小/通用复现镜像。
+
 ## 0. 预检
 
 ```bash
@@ -20,6 +23,7 @@ bash "$KIT/scripts/preflight.sh" --profile image   # 末行应为 PREFLIGHT: PAS
 - 拉基础镜像走加速器：`<registry_mirror>/library/<image>`（配置项 `registry_mirror`，出厂
   `docker.1ms.run`；Docker Hub 直连不通；daemon 不走宿主代理）。
 - 体积目标不明确时先跑 `"$KIT/scripts/analyze-image.sh" <image>`，按它的诊断改 Dockerfile。
+- **完整固件镜像禁止套用瘦身/裁包**（会破坏原厂 rootfs 完整性）；见 `references/firmware-emulation.md`。
 
 展开文档（按需读 `$KIT/references/`）：
 
@@ -47,18 +51,24 @@ bash "$KIT/scripts/preflight.sh" --profile image   # 末行应为 PREFLIGHT: PAS
 ## 3. 导出
 
 ```bash
-"$KIT/scripts/export-image.sh" <image> "$HOME" <image_prefix>-<应用>-<版本>
+"$KIT/scripts/export-image.sh" <image> "$PWD" <包名> --manifest "$PWD" --role repro --no-sidecar
 ```
 
-- 产出 `<image_prefix>-<应用>-<版本>.tar` + `.tar.sha256`；`docker save` 流式写 tar 的同时计算
-  sha256（不再回读做 `sha256sum -c`），随后 `docker load` 回环验证 tar/镜像并核对镜像 ID 一致。
-- 汇报给用户：镜像名、镜像 digest（`docker image inspect --format '{{.Id}}'`，填进 MANIFEST.image.digest）、
-  最终体积、tar 路径与 sha256、验证时实测 HTTP 状态码/端口/标题。
+- 产出项目根顶层 `<包名>.tar`（原子发布）并回写 MANIFEST：`docker save` 流式写临时 tar 同时算
+  sha256/字节数 → `docker load` 回环校验 tar/镜像与镜像 ID 一致 → rename 发布 → 登记
+  `image.digest` / `tar_sha256` / `tar_bytes`。失败不会覆盖旧 tar。
+- 校验和以 MANIFEST 的 `tar_sha256`/`tar_bytes` 为准；**不要在交付目录保留 `.tar.sha256`**
+  （会被门禁当残留归档，且文本里可能含 `forbidden_literals`）。--no-sidecar 在 --manifest 模式下已是默认。
+- 如果 manifest 使用 `images[]` 多镜像，先用 `--role` 指定条目；固件镜像详细流程见
+  `firmware-image.md`（还需 `firmware-verify.sh`、`FIRMWARE.md`、`emulation` 等字段）。
+- 汇报给用户：镜像名、镜像 digest、最终体积、tar 路径 + sha256 + 字节数、验证时实测状态码/端口/标题。
 
 ## 4. 交付 README
 
 按 `$KIT/references/delivery-readme.md` 写（导入/启动/端口/默认凭据/验证方式/已知现象/安全声明/边界）。
 交付 README 不得出现 `forbidden_literals`（默认 = `image_prefix`）字面量。
+固件镜像还应写顶层 `FIRMWARE.md`（模板 `$KIT/templates/FIRMWARE.md`），面向拿到 tar 的人说明来源、
+改动集、仿真方式与已知偏差；README 指向它。
 
 ## 5. 之后要复现漏洞？
 

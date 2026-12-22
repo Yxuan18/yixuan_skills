@@ -2,7 +2,7 @@
 # usage: clean-delivery.sh <project-root> [--archive DIR] [--dry-run] [--force] [--help]
 #
 # 把交付目录里的非交付物「移动」到归档目录（默认 sibling：<project>_build），不删除、可逆。
-# 只保留：poc/ evidence/ docs/ report/ reports/ analysis/、顶层 *.md、SHA256SUMS、MANIFEST.json。
+# 只保留：poc/ evidence/ docs/ report/ reports/ analysis/、顶层 *.md、已登记镜像 *.tar、SHA256SUMS、MANIFEST.json。
 # 隐藏项（.git/.env/.DS_Store 等）也要移出归档，不留在交付目录。
 # 结束后自动运行 delivery-check.sh，退出码与门禁一致（0 PASS / 1 FAIL）。
 # 同名归档冲突默认报错；--force 时先把旧归档改名为 <name>.old.<ts> 再移入。

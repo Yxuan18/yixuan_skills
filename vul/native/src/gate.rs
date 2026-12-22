@@ -63,6 +63,15 @@ static VERIFIED_AT_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\d{4}-\d{2}-\d{2}([T ].*)?$").unwrap());
 static NONCE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z0-9._-]{8,128}$").unwrap());
+static HEX64_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[0-9a-f]{64}$").unwrap());
+static ISO_VERIFIED_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\d{4}-\d{2}-\d{2}([T ].*)?$").unwrap());
+const IMAGE_ROLES: &[&str] = &["repro", "firmware"];
+const FIRMWARE_MD_PLACEHOLDERS: &[&str] = &[
+    "<原厂固件", "<固件版本", "<厂商", "<产品", "<仿真方式", "<已知偏差",
+    "<填写", "TODO",
+];
 static VERDICT_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"复现结果[：:]\s*\**\s*(PASS|FAIL|UNVERIFIED)").unwrap()
 });
@@ -263,6 +272,451 @@ fn check_python_syntax(files: &[PathBuf]) -> HashMap<PathBuf, String> {
     out
 }
 
+
+#[derive(Clone, Debug)]
+struct ImageInfo {
+    role: String,
+    digest: Option<String>,
+    tar: Option<(String, i64)>,
+    is_firmware: bool,
+}
+
+fn nonempty_str(v: Option<&Value>) -> Option<String> {
+    v.and_then(|x| x.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.to_string())
+}
+
+fn validate_probe(c: &Value, label: &str, errs: &mut Vec<String>, seen: &mut HashSet<String>) -> Option<String> {
+    let Some(obj) = c.as_object() else {
+        errs.push(format!("{} 必须是对象", label));
+        return None;
+    };
+    let name = match nonempty_str(obj.get("name")) {
+        Some(n) => {
+            if !seen.insert(n.clone()) {
+                errs.push(format!("{}.name 重复: {}", label, n));
+            }
+            Some(n)
+        }
+        None => {
+            errs.push(format!("{}.name 必须是非空字符串", label));
+            None
+        }
+    };
+    let proto = obj.get("protocol").and_then(|v| v.as_str()).unwrap_or("");
+    if proto != "http" && proto != "tcp" {
+        errs.push(format!("{}.protocol 必须是 http 或 tcp", label));
+    }
+    let port_ok = obj.get("port").and_then(|v| v.as_i64()).map(|p| (1..=65535).contains(&p)).unwrap_or(false);
+    if !port_ok {
+        errs.push(format!("{}.port 必须是 1-65535 的整数", label));
+    }
+    if proto == "http" {
+        let path_ok = obj.get("path").and_then(|v| v.as_str()).map(|p| p.starts_with('/')).unwrap_or(false);
+        if !path_ok {
+            errs.push(format!("{}.path 必须是以 / 开头的字符串", label));
+        }
+        if obj.contains_key("method") && nonempty_str(obj.get("method")).is_none() {
+            errs.push(format!("{}.method 必须是非空字符串", label));
+        }
+        if let Some(hdrs) = obj.get("headers") {
+            let ok = hdrs.as_object().map(|m| {
+                m.iter().all(|(k, v)| !k.is_empty() && v.is_string())
+            }).unwrap_or(false);
+            if !ok {
+                errs.push(format!("{}.headers 必须是字符串到字符串的对象", label));
+            }
+        }
+        if obj.contains_key("body") && obj.get("body").map(|v| !v.is_string()).unwrap_or(true) {
+            errs.push(format!("{}.body 必须是字符串", label));
+        }
+        if obj.contains_key("expect_code") {
+            let ok = obj.get("expect_code").and_then(|v| v.as_i64()).map(|n| (100..=599).contains(&n)).unwrap_or(false);
+            if !ok {
+                errs.push(format!("{}.expect_code 必须是 100-599 的整数", label));
+            }
+        }
+        if obj.contains_key("expect_body") && nonempty_str(obj.get("expect_body")).is_none() {
+            errs.push(format!("{}.expect_body 必须是非空字符串", label));
+        }
+    }
+    name
+}
+
+fn validate_verification(
+    e: &Value,
+    label: &str,
+    errs: &mut Vec<String>,
+    digest: Option<&str>,
+    raw_checks: &[Value],
+    check_names: &[String],
+    fw: Option<&Value>,
+) {
+    let Some(ver) = e.get("verification").and_then(|v| v.as_object()) else {
+        errs.push(format!("{}.verification 缺失：固件镜像必须由 firmware-verify.sh 校验并回写", label));
+        return;
+    };
+    if ver.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        errs.push(format!("{}.verification.ok 必须为 true（未通过固件校验）", label));
+    }
+    let vd = ver.get("image_digest").and_then(|v| v.as_str());
+    if !(vd.is_some() && digest.is_some() && vd == digest) {
+        errs.push(format!("{}.verification.image_digest 必须等于该镜像 digest（防止旧验证挂到新镜像）", label));
+    }
+    let va_ok = ver.get("verified_at").and_then(|v| v.as_str()).map(|s| ISO_VERIFIED_RE.is_match(s)).unwrap_or(false);
+    if !va_ok {
+        errs.push(format!("{}.verification.verified_at 必须是 ISO 日期/时间", label));
+    }
+    let total = raw_checks.len() as i64;
+    if ver.get("checks_total").and_then(|v| v.as_i64()) != Some(total)
+        || ver.get("checks_passed").and_then(|v| v.as_i64()) != Some(total)
+    {
+        errs.push(format!("{}.verification checks_total/checks_passed 必须等于 checks 数 {}", label, total));
+    }
+    match ver.get("results").and_then(|v| v.as_array()) {
+        Some(results) if results.len() == raw_checks.len() => {
+            let mut res_names: HashSet<String> = HashSet::new();
+            for r in results {
+                let Some(ro) = r.as_object() else {
+                    errs.push(format!("{}.verification.results 条目必须含 name/ok", label));
+                    continue;
+                };
+                let Some(name) = nonempty_str(ro.get("name")) else {
+                    errs.push(format!("{}.verification.results 条目必须含 name/ok", label));
+                    continue;
+                };
+                if ro.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+                    errs.push(format!("{}.verification.results[{}].ok 必须为 true", label, name));
+                }
+                res_names.insert(name);
+            }
+            for n in check_names {
+                if !res_names.contains(n) {
+                    errs.push(format!("{}.verification.results 缺少探测结果: {}", label, n));
+                }
+            }
+        }
+        _ => errs.push(format!("{}.verification.results 必须与 checks 一一对应", label)),
+    }
+    if fw.and_then(|f| f.get("restart")).and_then(|v| v.as_bool()) == Some(true)
+        && ver.get("restart_ok").and_then(|v| v.as_bool()) != Some(true)
+    {
+        errs.push(format!("{}.verification.restart_ok 必须为 true（firmware.restart=true）", label));
+    }
+}
+
+fn validate_image_object(
+    e: &Value,
+    label: &str,
+    errs: &mut Vec<String>,
+    role_required: bool,
+    require_verification: bool,
+) -> Option<ImageInfo> {
+    let Some(obj) = e.as_object() else {
+        errs.push(format!("{} 必须是对象", label));
+        return None;
+    };
+    if nonempty_str(obj.get("tag")).is_none() {
+        errs.push(format!("{}.tag 必须是非空字符串", label));
+    }
+    let digest = obj.get("digest").and_then(|v| v.as_str()).map(|s| s.to_string());
+    let digest_ok = digest.as_deref().map(|s| DIGEST_RE.is_match(s)).unwrap_or(false);
+    if !digest_ok {
+        let actual = obj.get("digest").cloned().unwrap_or(Value::Null);
+        errs.push(format!("{}.digest 必须是 sha256:<64 位小写 hex>（实际 {}）", label, py_repr(&actual)));
+    }
+    let role_val = obj.get("role");
+    let role = if role_required {
+        match role_val.and_then(|v| v.as_str()) {
+            Some(r) if IMAGE_ROLES.contains(&r) => r.to_string(),
+            _ => {
+                errs.push(format!("{}.role 必须是 repro 或 firmware", label));
+                role_val.and_then(|v| v.as_str()).unwrap_or("").to_string()
+            }
+        }
+    } else {
+        match role_val {
+            None | Some(Value::Null) => "repro".to_string(),
+            Some(v) => match v.as_str() {
+                Some(r) if IMAGE_ROLES.contains(&r) => r.to_string(),
+                _ => {
+                    errs.push(format!("{}.role 必须是 repro 或 firmware", label));
+                    "".to_string()
+                }
+            },
+        }
+    };
+    let fidelity = obj.get("fidelity").and_then(|v| v.as_str());
+    let has_tar_decl = obj.contains_key("tar_sha256") || obj.contains_key("tar_bytes");
+    let tar_sha = obj.get("tar_sha256").and_then(|v| v.as_str()).filter(|s| HEX64_RE.is_match(s)).map(|s| s.to_string());
+    let tar_bytes = obj.get("tar_bytes").and_then(|v| v.as_i64()).filter(|n| *n > 0);
+    let mut tar_info: Option<(String, i64)> = None;
+    if role == "firmware" || has_tar_decl {
+        let sha_ok = tar_sha.is_some();
+        let bytes_ok = tar_bytes.is_some();
+        if !sha_ok {
+            errs.push(format!("{}.tar_sha256 必须是 64 位小写 hex（firmware 镜像必填）", label));
+        }
+        if !bytes_ok {
+            errs.push(format!("{}.tar_bytes 必须是正整数（firmware 镜像必填）", label));
+        }
+        if sha_ok && bytes_ok {
+            tar_info = Some((tar_sha.clone().unwrap(), tar_bytes.unwrap()));
+        }
+    }
+    if role == "repro" {
+        if let Some(fid) = fidelity {
+            if fid != "service-repro" {
+                errs.push(format!("{}.fidelity 对 repro 镜像只能省略或为 service-repro", label));
+            }
+        }
+    } else if role == "firmware" {
+        if !matches!(fidelity, Some("rootfs-userspace") | Some("system-emulated")) {
+            errs.push(format!("{}.fidelity 必须是 rootfs-userspace|system-emulated", label));
+        }
+        let fw = obj.get("firmware");
+        let mut raw_checks: Vec<Value> = Vec::new();
+        let mut check_names: Vec<String> = Vec::new();
+        match fw {
+            Some(Value::Object(f)) => {
+                for k in ["vendor", "product", "version", "filename", "source", "extraction_tool"] {
+                    if nonempty_str(f.get(k)).is_none() {
+                        errs.push(format!("{}.firmware.{} 必须是非空字符串", label, k));
+                    }
+                }
+                if let Some(fn_s) = f.get("filename").and_then(|v| v.as_str()) {
+                    if fn_s.contains('/') || fn_s.contains('\\') || fn_s.contains("..") {
+                        errs.push(format!("{}.firmware.filename 必须是纯文件名（不含路径/..）", label));
+                    }
+                }
+                for k in ["sha256", "rootfs_sha256"] {
+                    let ok = f.get(k).and_then(|v| v.as_str()).map(|s| HEX64_RE.is_match(s)).unwrap_or(false);
+                    if !ok {
+                        errs.push(format!("{}.firmware.{} 必须是 64 位小写 hex", label, k));
+                    }
+                }
+                let mods_ok = f.get("modifications").and_then(|v| v.as_array()).map(|a| {
+                    a.iter().all(|x| x.as_str().map(|s| !s.trim().is_empty()).unwrap_or(false))
+                }).unwrap_or(false);
+                if !mods_ok {
+                    errs.push(format!("{}.firmware.modifications 必须是字符串数组（无改动也要写 []）", label));
+                }
+                let fb = match f.get("fallback") {
+                    None => false,
+                    Some(v) => match v.as_bool() {
+                        Some(b) => b,
+                        None => {
+                            errs.push(format!("{}.firmware.fallback 必须是布尔值", label));
+                            false
+                        }
+                    },
+                };
+                let reqv = f.get("requested_version");
+                if reqv.is_some() && reqv.and_then(|v| v.as_str()).map(|s| !s.trim().is_empty()).unwrap_or(false) == false {
+                    errs.push(format!("{}.firmware.requested_version 必须是非空字符串", label));
+                }
+                if fb {
+                    if nonempty_str(f.get("requested_version")).is_none() {
+                        errs.push(format!("{}.firmware.fallback=true 必须登记 requested_version", label));
+                    }
+                    if nonempty_str(f.get("fallback_reason")).is_none() {
+                        errs.push(format!("{}.firmware.fallback=true 必须登记 fallback_reason", label));
+                    }
+                }
+                let req_str = nonempty_str(f.get("requested_version"));
+                let ver_str = nonempty_str(f.get("version"));
+                if let (Some(a), Some(b)) = (req_str, ver_str) {
+                    if a != b && !fb {
+                        errs.push(format!("{}.firmware.version 与 requested_version 不一致，必须显式 fallback=true + fallback_reason", label));
+                    }
+                }
+                if f.contains_key("restart") && f.get("restart").map(|v| !v.is_boolean()).unwrap_or(true) {
+                    errs.push(format!("{}.firmware.restart 必须是布尔值", label));
+                }
+            }
+            _ => errs.push(format!("{}.firmware 必须是对象（vendor/product/version/filename/sha256/source/rootfs_sha256/extraction_tool/modifications）", label)),
+        }
+        match obj.get("emulation") {
+            Some(Value::Object(emu)) => {
+                let mode = emu.get("mode").and_then(|v| v.as_str()).unwrap_or("");
+                if !matches!(mode, "qemu-user" | "qemu-system" | "native") {
+                    errs.push(format!("{}.emulation.mode 必须是 qemu-user|qemu-system|native", label));
+                }
+                if nonempty_str(emu.get("arch")).is_none() {
+                    errs.push(format!("{}.emulation.arch 必须是非空字符串", label));
+                }
+                let lims = emu.get("limitations").and_then(|v| v.as_array());
+                let lims_ok = lims.map(|a| a.iter().all(|x| x.as_str().map(|s| !s.trim().is_empty()).unwrap_or(false))).unwrap_or(false);
+                if !lims_ok {
+                    errs.push(format!("{}.emulation.limitations 必须是字符串数组（必须如实列出仿真缺口）", label));
+                }
+                let lims_nonempty = lims.map(|a| !a.is_empty()).unwrap_or(false);
+                if fidelity == Some("rootfs-userspace") {
+                    if !matches!(mode, "qemu-user" | "native") {
+                        errs.push(format!("{}.emulation.mode 与 fidelity=rootfs-userspace 不符（应为 qemu-user 或 native）", label));
+                    }
+                    if !lims_nonempty {
+                        errs.push(format!("{}.emulation.limitations 在 rootfs-userspace 下不能为空（必须列出内核/硬件等缺口）", label));
+                    }
+                } else if fidelity == Some("system-emulated") && mode != "qemu-system" {
+                    errs.push(format!("{}.emulation.mode 与 fidelity=system-emulated 不符（应为 qemu-system）", label));
+                }
+            }
+            _ => errs.push(format!("{}.emulation 必须是对象（mode/arch/limitations）", label)),
+        }
+        match obj.get("checks").and_then(|v| v.as_array()) {
+            Some(arr) if !arr.is_empty() => {
+                raw_checks = arr.clone();
+                let mut seen = HashSet::new();
+                for (j, c) in raw_checks.iter().enumerate() {
+                    if let Some(n) = validate_probe(c, &format!("{}.checks[{}]", label, j), errs, &mut seen) {
+                        check_names.push(n);
+                    }
+                }
+            }
+            _ => errs.push(format!("{}.checks 必须是非空探测数组（至少一条 http/tcp 探测）", label)),
+        }
+        if require_verification {
+            validate_verification(e, label, errs, digest.as_deref(), &raw_checks, &check_names, fw);
+        }
+    }
+    let is_firmware = role == "firmware";
+    Some(ImageInfo {
+        role,
+        digest: if digest_ok { digest } else { None },
+        tar: tar_info,
+        is_firmware,
+    })
+}
+
+fn validate_images_spec(m: &Value, errs: &mut Vec<String>) -> Vec<ImageInfo> {
+    let mut infos: Vec<ImageInfo> = Vec::new();
+    let raw_images = m.get("images");
+    let has_images_key = raw_images.map(|v| !v.is_null()).unwrap_or(false);
+    let legacy = m.get("image");
+    if has_images_key {
+        let arr: Vec<Value> = match raw_images.and_then(|v| v.as_array()) {
+            Some(a) if !a.is_empty() => a.clone(),
+            _ => {
+                errs.push("images 必须是非空数组".to_string());
+                Vec::new()
+            }
+        };
+        for (i, e) in arr.iter().enumerate() {
+            if let Some(info) = validate_image_object(e, &format!("images[{}]", i), errs, true, true) {
+                infos.push(info);
+            }
+        }
+        if let Some(lv) = legacy {
+            if !lv.is_null() {
+                let Some(lo) = lv.as_object() else {
+                    errs.push("image 必须是对象（含 tag/digest）".to_string());
+                    return infos;
+                };
+                let matched = arr.iter().any(|e| {
+                    e.as_object().map(|eo| {
+                        eo.get("tag") == lo.get("tag") && eo.get("digest") == lo.get("digest")
+                    }).unwrap_or(false)
+                });
+                if !matched {
+                    errs.push("同时存在 image 与 images 时，image 必须与 images 中某项的 tag/digest 一致".to_string());
+                }
+            }
+        }
+    } else {
+        match legacy {
+            Some(v) if v.is_object() => {
+                if let Some(info) = validate_image_object(v, "image", errs, false, true) {
+                    infos.push(info);
+                }
+            }
+            _ => errs.push("image 必须是对象（含 tag/digest），或多镜像使用非空 images 数组".to_string()),
+        }
+    }
+    let mut roles = HashSet::new();
+    for i in &infos {
+        if !i.role.is_empty() && !roles.insert(i.role.clone()) {
+            errs.push("images 的 role 不能重复（repro / firmware 各最多一个）".to_string());
+            break;
+        }
+    }
+    infos
+}
+
+fn validate_tar_delivery(root_abs: &Path, infos: &[ImageInfo], errs: &mut Vec<String>) {
+    let mut declared: Vec<(String, String, i64)> = Vec::new();
+    for i in infos {
+        if let Some((sha, b)) = &i.tar {
+            declared.push((i.role.clone(), sha.clone(), *b));
+        }
+    }
+    let mut entries: Vec<String> = Vec::new();
+    if let Ok(rd) = fs::read_dir(root_abs) {
+        for e in rd.flatten() {
+            entries.push(e.file_name().to_string_lossy().to_string());
+        }
+    }
+    entries.sort();
+    let mut computed: Vec<(String, String, i64)> = Vec::new();
+    for fn_name in entries {
+        if !fn_name.ends_with(".tar") {
+            continue;
+        }
+        let p = root_abs.join(&fn_name);
+        if fs::symlink_metadata(&p).map(|m| m.file_type().is_symlink()).unwrap_or(false) {
+            errs.push(format!("顶层 tar 不能是符号链接: {}", fn_name));
+            continue;
+        }
+        if !p.is_file() {
+            continue;
+        }
+        match sha256_file(&p) {
+            Ok(h) => {
+                let b = fs::metadata(&p).map(|m| m.len() as i64).unwrap_or(-1);
+                computed.push((fn_name, h, b));
+            }
+            Err(e) => errs.push(format!("无法读取顶层 tar {}: {}", fn_name, e)),
+        }
+    }
+    for (role, sha, nbytes) in &declared {
+        let matched = computed.iter().any(|(_, h, b)| h == sha && b == nbytes);
+        if !matched {
+            if let Some((same_name, _, _)) = computed.iter().find(|(_, h, _)| h == sha) {
+                errs.push(format!("镜像 role={} 声明的 tar_bytes={} 与实际 {} 大小不一致", role, nbytes, same_name));
+            } else {
+                errs.push(format!("镜像 role={} 声明的 tar 未在项目根找到（sha256={}, bytes={}）", role, sha, nbytes));
+            }
+        }
+    }
+    for (fn_name, h, b) in &computed {
+        if !declared.iter().any(|(_, sha, nbytes)| h == sha && b == nbytes) {
+            errs.push(format!("顶层 tar {} 未在 MANIFEST 登记（tar_sha256 不匹配任何镜像）", fn_name));
+        }
+    }
+}
+
+fn validate_firmware_md(root_abs: &Path, infos: &[ImageInfo], errs: &mut Vec<String>) {
+    if !infos.iter().any(|i| i.is_firmware) {
+        return;
+    }
+    let fp = root_abs.join("FIRMWARE.md");
+    if !fp.is_file() {
+        errs.push("固件镜像项目必须提供顶层 FIRMWARE.md（固件来源/仿真方式/改动集/已知偏差/验证方式）".to_string());
+        return;
+    }
+    match fs::read_to_string(&fp) {
+        Ok(txt) => {
+            if txt.trim().is_empty() {
+                errs.push("FIRMWARE.md 不能为空".to_string());
+            } else if has_ph(&txt, FIRMWARE_MD_PLACEHOLDERS) {
+                errs.push("FIRMWARE.md 仍含模板占位符".to_string());
+            }
+        }
+        Err(e) => errs.push(format!("无法读取 FIRMWARE.md: {}", e)),
+    }
+}
+
 fn gate_impl(argv: &[String]) -> i32 {
     let mut root_s = ".".to_string();
     let mut positional = 0;
@@ -436,7 +890,7 @@ fn gate_impl(argv: &[String]) -> i32 {
     }
     for p in doc_paths {
         let bn = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-        if matches!(bn.as_str(), "README.md" | "INDEX.md" | "LICENSE.md" | "CHANGELOG.md") {
+        if matches!(bn.as_str(), "README.md" | "INDEX.md" | "LICENSE.md" | "CHANGELOG.md" | "FIRMWARE.md") {
             continue;
         }
         if !ID_RE.is_match(&bn) {
@@ -451,7 +905,7 @@ fn gate_impl(argv: &[String]) -> i32 {
     }
 
     // 5) MANIFEST schema
-    println!("== [5/9] MANIFEST.json 契约（schema / 镜像 digest / 三态 / evidence / nonce）==");
+    println!("== [5/9] MANIFEST.json 契约（镜像角色/固件溯源与校验/tar / 三态 / evidence / nonce）==");
     let mp = root_abs.join("MANIFEST.json");
     let mut manifest: Option<Value> = None;
     let mut manifest_err: Option<String> = None;
@@ -498,26 +952,20 @@ fn gate_impl(argv: &[String]) -> i32 {
                 _ => errs.push(format!("{} 必须是非空字符串", key)),
             }
         }
-        match m.get("image") {
-            Some(Value::Object(img)) => {
-                let digest = img.get("digest").cloned().unwrap_or(Value::Null);
-                let ok = digest
-                    .as_str()
-                    .map(|s| DIGEST_RE.is_match(s))
-                    .unwrap_or(false);
-                if !ok {
-                    errs.push(format!(
-                        "image.digest 必须是 sha256:<64 位小写 hex>（实际 {}）",
-                        py_repr(&digest)
-                    ));
-                }
+        let images_infos = validate_images_spec(m, &mut errs);
+        let has_firmware = images_infos.iter().any(|i| i.is_firmware);
+        let digests: HashSet<String> = images_infos.iter().filter_map(|i| i.digest.clone()).collect();
+        let tar_declared = images_infos.iter().any(|i| i.tar.is_some());
+        let need_bind = images_infos.len() > 1 || has_firmware || tar_declared;
+        let raw_cves = m.get("cves");
+        let cves: Vec<Value> = match raw_cves.and_then(|v| v.as_array()) {
+            Some(a) if !a.is_empty() || has_firmware => a.clone(),
+            Some(_) => {
+                errs.push("cves 必须是非空数组（纯镜像交付仅允许已登记的 firmware 镜像并完成 firmware-verify）".to_string());
+                Vec::new()
             }
-            _ => errs.push("image 必须是对象（含 tag/digest）".to_string()),
-        }
-        let cves: Vec<Value> = match m.get("cves").and_then(|v| v.as_array()) {
-            Some(a) if !a.is_empty() => a.clone(),
-            _ => {
-                errs.push("cves 必须是非空数组".to_string());
+            None => {
+                errs.push("cves 必须是数组".to_string());
                 Vec::new()
             }
         };
@@ -577,6 +1025,27 @@ fn gate_impl(argv: &[String]) -> i32 {
                 }
                 _ => errs.push(format!("{}: evidence 必须是非空字符串（一句话证据）", cid)),
             }
+            match obj.get("verified_on") {
+                Some(Value::String(s)) => {
+                    if !digests.contains(s) {
+                        errs.push(format!(
+                            "{}: verified_on 必须匹配某个镜像 digest（实际 {}）",
+                            cid,
+                            py_repr(&Value::String(s.clone()))
+                        ));
+                    }
+                }
+                Some(Value::Null) | None => {
+                    if need_bind {
+                        errs.push(format!("{}: 多镜像/固件镜像/声明 tar 的镜像项目必须登记 verified_on=<对应镜像 digest>", cid));
+                    }
+                }
+                Some(other) => errs.push(format!(
+                    "{}: verified_on 必须匹配某个镜像 digest（实际 {}）",
+                    cid,
+                    py_repr(other)
+                )),
+            }
             if v.as_str() == Some("PASS") {
                 let va = obj.get("verified_at").cloned().unwrap_or(Value::Null);
                 let ok = va
@@ -602,14 +1071,29 @@ fn gate_impl(argv: &[String]) -> i32 {
                 }
             }
         }
+        validate_firmware_md(&root_abs, &images_infos, &mut errs);
+        validate_tar_delivery(&root_abs, &images_infos, &mut errs);
         for e in &errs {
             err(&format!("✗ {}", e));
         }
         if !errs.is_empty() {
             bad = true;
         } else {
+            let img_desc = images_infos
+                .iter()
+                .map(|i| {
+                    let d = i.digest.as_deref().map(|s| {
+                        let end = std::cmp::min(19, s.len());
+                        if s.len() > 7 { s[7..end].to_string() } else { s.to_string() }
+                    }).unwrap_or_else(|| "?".to_string());
+                    format!("{}:{}…", i.role, d)
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
             println!(
-                "  ok — {} 条: PASS={} FAIL={} UNVERIFIED={}",
+                "  ok — images={} ({}), cves={}: PASS={} FAIL={} UNVERIFIED={}",
+                images_infos.len(),
+                img_desc,
                 cves.len(),
                 pass,
                 fail_n,
@@ -1085,7 +1569,7 @@ fn gate_impl(argv: &[String]) -> i32 {
     }
 
     // 9) cleanliness
-    println!("== [9/9] 交付目录清洁（只保留 PCAP/POC/文档/清单；无隐藏项 / .log / .pcap.sha256）==");
+    println!("== [9/9] 交付目录清洁（只保留 PCAP/POC/文档/清单/镜像 tar；无隐藏项 / .log / .pcap.sha256 / .tar.sha256）==");
     let mut bad9 = false;
     for p in walk_files(&root_abs, true) {
         let relp = rel(&root_abs, &p);
@@ -1113,14 +1597,14 @@ fn gate_impl(argv: &[String]) -> i32 {
         if is_dir && allowed_top.contains(&e.as_str()) {
             continue;
         }
-        if !is_dir && (e.ends_with(".md") || e == "SHA256SUMS" || e == "MANIFEST.json") {
+        if !is_dir && (e.ends_with(".md") || e.ends_with(".tar") || e == "SHA256SUMS" || e == "MANIFEST.json") {
             continue;
         }
         if e.starts_with('.') {
             err(&format!("✗ 隐藏项不得留在交付目录: {} — 用 clean-delivery.sh 归档", e));
         } else {
             err(&format!(
-                "✗ 非交付物残留: {} — 只保留 PCAP/POC/文档；用 clean-delivery.sh 归档",
+                "✗ 非交付物残留: {} — 只保留 PCAP/POC/文档/清单/已登记的镜像 tar；用 clean-delivery.sh 归档",
                 e
             ));
         }

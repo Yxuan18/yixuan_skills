@@ -120,7 +120,7 @@ pub fn run_preflight_cli(argv: &[String]) -> i32 {
         }
         if a == "--profile" {
             if i + 1 >= argv.len() {
-                err("✗ --profile 必须是 repro|image|full");
+                err("✗ --profile 必须是 repro|image|firmware|full");
                 return EX_USAGE;
             }
             profile = argv[i + 1].clone();
@@ -137,8 +137,8 @@ pub fn run_preflight_cli(argv: &[String]) -> i32 {
     }
     if profile == "repro" || profile == "full" {
         profile = "repro".to_string();
-    } else if profile != "image" {
-        err("✗ --profile 必须是 repro|image|full");
+    } else if profile != "image" && profile != "firmware" {
+        err("✗ --profile 必须是 repro|image|firmware|full");
         return EX_USAGE;
     }
 
@@ -433,9 +433,64 @@ pub fn run_preflight_cli(argv: &[String]) -> i32 {
             );
         }
     } else {
-        row("skip", "dumpcap", "profile=image：不需要", &mut fails, &mut warns);
-        row("skip", "capinfos", "profile=image：不需要", &mut fails, &mut warns);
-        row("skip", "tshark", "profile=image：不需要", &mut fails, &mut warns);
+        let msg = format!("profile={}：不需要", profile);
+        row("skip", "dumpcap", &msg, &mut fails, &mut warns);
+        row("skip", "capinfos", &msg, &mut fails, &mut warns);
+        row("skip", "tshark", &msg, &mut fails, &mut warns);
+    }
+
+    if profile == "firmware" {
+        let fw_tools: Vec<&str> = [
+            "unsquashfs", "7z", "binwalk", "sasquatch",
+            "ubireader_extract_images", "ubireader_extract_files",
+        ]
+        .iter()
+        .copied()
+        .filter(|c| have(c))
+        .collect();
+        if fw_tools.is_empty() {
+            row(
+                "warn",
+                "firmware-tools",
+                "未发现固件解包工具（可在 builder 容器内安装 unsquashfs/binwalk/ubireader）",
+                &mut fails,
+                &mut warns,
+            );
+        } else {
+            row(
+                "ok",
+                "firmware-tools",
+                &format!("解包工具可用: {}", fw_tools.join(", ")),
+                &mut fails,
+                &mut warns,
+            );
+        }
+        let qemus: Vec<&str> = [
+            "qemu-arm-static", "qemu-aarch64-static", "qemu-mips-static",
+            "qemu-mipsel-static", "qemu-mips64-static", "qemu-mips64el-static",
+            "qemu-arm", "qemu-aarch64",
+        ]
+        .iter()
+        .copied()
+        .filter(|c| have(c))
+        .collect();
+        if qemus.is_empty() {
+            row(
+                "warn",
+                "qemu-user",
+                "未发现 qemu-user 模拟器（rootfs-userspace 需 qemu-*-static，可 COPY 进镜像；不要依赖宿主 binfmt）",
+                &mut fails,
+                &mut warns,
+            );
+        } else {
+            row(
+                "ok",
+                "qemu-user",
+                &format!("可用: {}", qemus.join(", ")),
+                &mut fails,
+                &mut warns,
+            );
+        }
     }
 
     if have("sudo") && run_ok(&["timeout", "5", "sudo", "-n", "true"]) {

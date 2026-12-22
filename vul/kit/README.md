@@ -9,10 +9,11 @@
 $KIT/                         # 本目录
 ├── WORKFLOW.md               # 唯一真源：交付契约 / 命名 / 脚本接口 / 证据 / 安全 / 诚实原则
 ├── playbooks/
-│   ├── image-build.md        # 镜像构建 → 验证 → 导出
+│   ├── image-build.md        # 通用/最小复现镜像：构建 → 验证 → 导出
+│   ├── firmware-image.md     # 完整固件/像真机镜像：溯源 → 解包/仿真 → firmware-verify → tar → 门禁
 │   ├── vuln-reproduce.md     # 起环境 → 抓包 → PoC → 验证 → 报告 → 门禁
 │   └── vuln-hunt.md          # 漏洞挖掘：攻击面/功能点逐个排查 → 4 worker → CVE 提交规范报告
-├── references/               # 按需展开的细则（config、命名、环境、瘦身、LAMP、CLI 安装、README）
+├── references/               # 按需展开的细则（config、命名、环境、固件仿真、瘦身、LAMP、CLI 安装、README）
 ├── scripts/                  # 全部可执行脚本（统一退出码 + 稳定哨兵，见 WORKFLOW §3）
 │   ├── lib.sh                # bash 公共函数（ID_ERE、pcap_packets、config 访问）
 │   ├── vul_common.py         # 唯一实现：ID 正则 / 单遍 pcap_probe(pcapng) / SHA256SUMS / nonce
@@ -20,6 +21,7 @@ $KIT/                         # 本目录
 │   ├── vulctl.py             # 单进程引擎：gate/preflight/repro-verify/status/clean-delivery +
 │   │                         #   原子合并/流式归档 + batch 调度（合并后统一门禁）
 │   ├── config.sh             # 配置查看入口
+│   ├── firmware-verify.sh    # 固件镜像验收（MANIFEST checks → verification 回写）
 │   ├── nvd_search.py         # NVD / CVE.org 扩展检索入口（编排/合并）
 │   ├── cveorg_search.py      # CVE.org restapiv1/search + cveawg 详情适配（CVE JSON 5.x）
 │   ├── nvd_http.py           # 网络访问/白名单/重定向/离线 fixture/缓存接入
@@ -38,7 +40,7 @@ $KIT/                         # 本目录
 │   ├── hunt-plan-check.sh    # hunt 计划覆盖校验入口（HUNT_PLAN 哨兵）
 │   └── data/cwe-mappable.json # 官方 CWE 编号 → 名称映射（供报告 CWE 名称校验）
 ├── templates/                # poc-template.py / REPORT-CVE.md / MANIFEST.json /
-│                             #   HUNT-SURFACE.md / HUNT-REPORT.md / HUNT-SCOPE.json
+│                             #   FIRMWARE.md / HUNT-SURFACE.md / HUNT-REPORT.md / HUNT-SCOPE.json
 └── tests/
     ├── run-tests.sh          # 黑盒回归/对抗性测试（含 test_core.py 调用）
     ├── test_core.py          # 进程内核心单测（单遍 probe/缓存/原子写/自动回写/spawn）
@@ -74,7 +76,8 @@ $KIT/                         # 本目录
 `gate`/`status`/`repro` 内部直接调用。
 
 仍为 Python：`vulctl.py` 的 `merge-entry`/`merge-evidence`/`evidence-archive`/`capture-stop`/
-`batch`（并发合并与调度逻辑）、`nvd_*.py`/`cveorg_search.py`（网络与缓存）、`hunt_*.py`
+`batch`（并发合并与调度逻辑）、`firmware-verify`（固件 checks 运行/回写）与 `register-image`
+（tar 绑定 MANIFEST）、`nvd_*.py`/`cveorg_search.py`（网络与缓存）、`hunt_*.py`
 （scope、HTTP 探测、证据封存、计划与报告校验——低频且正则/校验规则密集），以及
 `vul_common.py` 的全部 in-process 参考实现。
 

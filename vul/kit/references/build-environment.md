@@ -5,6 +5,10 @@
 > 镜像加速器、探活代理地址已参数化到 `config.json`：`registry_mirror`、`proxy.probe_proxy`、
 > `proxy.probe_url`（见 `references/config.md`），换机器改配置即可，不要改本文件。
 >
+> 固件拟真镜像（`preflight --profile firmware`）另需固件解包工具（`unsquashfs`/`binwalk`/`ubireader`
+> 等，可装在 builder 容器）与对应架构 `qemu-*-static`；不要依赖宿主 binfmt（需 root 改宿主）。
+> 详见 `references/firmware-emulation.md`。
+>
 > **支持平台**：Linux（x86_64/arm64）+ Docker Engine。抓包流程依赖 Linux 的 dumpcap 权限、
 > `/proc`、`/dev/tcp` 与 GNU coreutils/findutils/grep（bash >= 4.4、python3 >= 3.8）。
 > macOS/Windows 的 Docker Desktop 网络模型不同，宿主抓不到容器网桥流量，本流程未验证。

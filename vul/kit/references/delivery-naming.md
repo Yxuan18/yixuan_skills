@@ -9,7 +9,7 @@
 | 1 | **文件按 ID 命名**：POC、PCAP、报告，每条漏洞一套，文件名都含 ID | 文件名是身份证，能和漏洞库 1:1 对账 |
 | 2 | **目录名不带 ID**：工作目录 `<软件>_<版本>`（`_` 分隔），内部按职能 `poc/` `evidence/` `docs/` | 目录是槽位，换漏洞、换项目结构不变 |
 | 3 | **交付件（POC/文档/清单）不含 `forbidden_literals` 字面量**（不分大小写；默认 = 配置的 `image_prefix`，出厂为 `topsec`） | 内部镜像命名空间不该出现在对外交付件里 |
-| 4 | **交付目录只保留 PCAP、POC、文档、清单**：不留 `.log`、`.pcap.sha256`、构建环境/脚本/中间材料、隐藏项 | 交付目录不是工作区，别人拿到就能复核 |
+| 4 | **交付目录只保留 PCAP、POC、文档、清单、已登记镜像 tar**：不留 `.log`、`.pcap.sha256`、`.tar.sha256`、构建环境/脚本/中间材料、隐藏项 | 交付目录不是工作区，别人拿到就能复核 |
 
 规则 1+2 合起来：**目录管「是什么」，文件名管「哪一个」**。
 
@@ -54,7 +54,17 @@
 
 项目根必须有 `MANIFEST.json`，字段定义见 `WORKFLOW.md` §1 与 `templates/MANIFEST.json`。
 
-- 顶层：`schema`=1、`software`/`version` 非空、`image.digest` 为 `sha256:<64 位小写 hex>`。
+- 顶层：`schema`=1、`software`/`version` 非空、`image`（或 `images[]`）的 `digest` 为
+  `sha256:<64 位小写 hex>`；镜像 `role` 为 `repro`（省略默认）或 `firmware`，各最多一个。多镜像时
+  `image`（若保留）必须与 `images[]` 某项一致；每条 CVE 在多镜像/固件/声明 tar 项目必须写
+  `verified_on: "<镜像 digest>"` 绑定实际验证镜像。
+- `role=firmware` 条目：`fidelity`（`rootfs-userspace|system-emulated`）、`firmware`（溯源/版本回退/
+  改动集）、`emulation`（mode/arch/limitations）、`checks`（HTTP/TCP 探测）、`verification`
+  （`firmware-verify.sh` 回写）、`tar_sha256`/`tar_bytes`；项目根必须有 `FIRMWARE.md`。只有这类镜像
+  项目允许 `cves: []`（纯镜像交付）。完整字段见 `WORKFLOW.md` §1。
+- tar：导出的镜像 tar 放项目根顶层并在 MANIFEST 登记 `tar_sha256`（64 hex）/`tar_bytes`；门禁逐个
+  核验文件 sha256/大小并拒绝未登记顶层 tar。不要把 tar 文件名塞进 MANIFEST/README（会泄漏前缀），
+  不要保留 `.tar.sha256`。
 - 每条 CVE：`id` / `title`（非空）/ `verdict`（PASS|FAIL|UNVERIFIED）/ `evidence`（非空）/ `poc` / `report`；
   `PASS` 还必须有 `pcap`、`pcap_sha256`、`pcap_packets`（>=1 整数）、`nonce`（8-128 位 `[A-Za-z0-9._-]`，
   且 PCAP 原始字节中能找到它）。扩展发现的条目可带可选 `discovered_from: "<种子 CVE>"`，门禁忽略额外字段。
@@ -84,7 +94,7 @@ scripts/clean-delivery.sh <项目根> [--archive <目录>] [--dry-run] [--force]
 
 - 默认归档目录：兄弟目录 `<项目名>_build/`。
 - 允许保留在项目根：`poc/`、`evidence/`、`docs/`、`report/`、`reports/`、`analysis/`、
-  顶层 `*.md`、`SHA256SUMS`、`MANIFEST.json`。
+  顶层 `*.md`（含 `FIRMWARE.md`）、已登记顶层 `*.tar`、`SHA256SUMS`、`MANIFEST.json`。
 - 其余顶层条目（包括隐藏项 `.git`/`.env`/`.DS_Store` 等）整体 `mv` 进归档目录（所以可从归档找回）。
 - 同名归档已存在时报错；`--force` 先把旧归档改名为 `<name>.old.<ts>` 再移入。
 - 脚本结束时在进程内自动跑 9 项结构门禁（等价 `delivery-check.sh`），退出码与门禁一致并输出
@@ -94,7 +104,7 @@ scripts/clean-delivery.sh <项目根> [--archive <目录>] [--dry-run] [--force]
 - 所有 `.log` 文件（串口/内核 trace 等非 pcap 证据把原文引用进报告正文，不留附件）；
 - 所有 `.pcap.sha256` 单文件（校验统一进 `SHA256SUMS`）；
 - 构建环境与中间材料：`docker/`、`fw/`、`dist/`、`work/`、`runs/`、`tools/`、`scripts/`、
-  `run*.sh`、`*.tar`、`*.whl`、`*.zip`、`*.bin`、反汇编产物等；
+  `run*.sh`、未登记 `*.tar`、`*.tar.sha256`、`*.whl`、`*.zip`、`*.bin`、反汇编产物等；
 - `evidence/` 下非交付物（只留 `.pcap` / `.md` / `SHA256SUMS` / `MAP.tsv`），
   `poc/` 下只留 `.py` / `.md` / `SHA256SUMS`，`docs|report|reports|analysis` 下只留 `.md`。
 
@@ -112,7 +122,8 @@ docker run -itdP "$IMG"
 ```
 
 - 注释、示例命令、镜像引用、`MANIFEST.json` 里都不写 `<image_prefix>/...` 或 `<image_prefix>-*.tar`；
-  大小写变体同样禁止。
+  大小写变体同样禁止。镜像 tar 文件名按约定可含前缀，但 MANIFEST 只存 `tar_sha256`/`tar_bytes`，
+  校验时用 `sha256sum *.tar` 与 MANIFEST 对比；不要生成含 tar 文件名的 `.tar.sha256` 文本。
 - 目标本身就是该命名空间产品、payload 里非写不可时：先停下问用户；**用户明确同意后**才用
   `DELIVERY_ALLOW_FORBIDDEN=1 scripts/delivery-check.sh <项目根>`（旧名 `DELIVERY_ALLOW_TOPSEC=1`
   仍兼容）放行（门禁降为警告），并在交付说明中记录这是经用户同意的例外。默认（不设变量）一律失败。
@@ -127,18 +138,21 @@ scripts/delivery-check.sh <项目根>    # 单独门禁检查（clean 已包含�
 共 9 项：
 
 1. 敏感字面量泄漏（`forbidden_literals`/默认 `image_prefix`，所有文本文件，不分大小写；扫描出错按失败处理）
+   注意：二进制 tar 因前 8192 字节含 NUL 被跳过，但 `.tar.sha256` 是文本会触发扫描。
 2. 目录名是否含 ID；项目目录是否为 `<软件>_<版本>`（格式仅提示）
 3. `poc/*.py` 与 `*.pcap` 文件名是否含 ID
 4. 顶层与 `docs/`、`report/`、`reports/`、`analysis/` 下非索引 `.md` 是否含 ID
 5. `MANIFEST.json` schema：合法 JSON、schema=1、`software`/`version`/`title` 非空、
-   `image.digest` 为 `sha256:<64 hex>`、ID 合法且不重复、verdict 三态、evidence 非空、
-   PASS 必须有 `verified_at` 与 `nonce`
+   镜像 role/tag/digest、`verified_on`（多镜像/固件/声明 tar 必填）、固件溯源/emulation/checks/verification、
+   `FIRMWARE.md`、顶层 tar 与 `tar_sha256`/`tar_bytes` 绑定、ID 合法且不重复、verdict 三态、
+   evidence 非空、PASS 必须有 `verified_at` 与 `nonce`（纯固件镜像允许 `cves: []`）
 6. 三件套与文件对应：登记文件存在且文件名含该条目的 ID；报告 `复现结果：<VERDICT>` 与 MANIFEST 一致、
    无模板占位符；PASS 必须 POC+PCAP+报告，且登记 `pcap_sha256` / `pcap_packets`；磁盘上出现但未登记的 ID 报错
 7. 证据完整性：每个含 pcap 的目录有 `SHA256SUMS` 且全部通过、每个 pcap 已登记且可解析、包数 > 0、
    与 `MANIFEST.json` 的 sha256/包数一致；PASS 的 pcap 必须包含 manifest `nonce`
 8. POC 协议静态检查：`poc/*.py` 可编译且源码包含 `REPRO_VERDICT` 输出协议
-9. 清洁度：无 `.log`、无 `.pcap.sha256`、无隐藏项、顶层与各交付目录无非交付物
+9. 清洁度：无 `.log`、无 `.pcap.sha256`、无 `.tar.sha256`、无隐藏项、顶层与各交付目录无非交付物
+   （顶层已登记 `*.tar` 是交付物，可保留）
 
 **门禁只做结构检查**；动态复现结论由 `repro-verify.sh` 负责。两者都过才算可交付，汇报时分别说明。
 门禁通过输出 `DELIVERY_CHECK: PASS`；否则 `DELIVERY_CHECK: FAIL` 并退出 1。

@@ -4,7 +4,8 @@
 
 **复现结果：PASS | FAIL | UNVERIFIED**
 
-- 目标：<产品/型号>，固件/版本 <版本>（镜像 digest：`sha256:<...>`）
+- 目标：<产品/型号>，固件/版本 <版本>（镜像 digest：`sha256:<...>`；与 MANIFEST `cves[].verified_on` 一致）
+- 验证镜像 role/保真等级（如 repro / firmware · rootfs-userspace）：<说明；若同时存在多镜像，写明只在哪个镜像上验证>
 - 发现来源：用户指定，或 NVD / CVE.org 关键词扩展（注明种子 CVE 与候选文档；未扩张时在 §7 写明原因）
 - 漏洞组件：<二进制/服务/端口/函数>
 - 触发：<一句话描述输入或请求>

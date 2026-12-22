@@ -1,7 +1,7 @@
 {
   "name": "vul",
-  "version": "1.4.0",
-  "description": "漏洞复现与漏洞挖掘全流程插件：主 agent 负责构建可复现 Docker 环境、抓包取证（nonce 绑定）、PoC 严格判读、MANIFEST 交付门禁与归档清理；并提供漏洞挖掘（hunt）选项，逐个排查攻击面与功能点、默认 4 个 worker 深挖、产出 CVE 提交规范 Markdown。",
+  "version": "1.5.0",
+  "description": "漏洞复现与漏洞挖掘全流程插件：主 agent 负责构建可复现 Docker 环境与完整固件/拟真镜像（role=firmware、固件 provenance、firmware-verify、FIRMWARE.md）、抓包取证（nonce 绑定）、PoC 严格判读、MANIFEST 交付门禁（多镜像 verified_on、顶层 tar 校验）与归档清理；并提供漏洞挖掘（hunt）选项，逐个排查攻击面与功能点、默认 4 个 worker 深挖、产出 CVE 提交规范 Markdown。",
   "author": {
     "name": "yixuan"
   },
