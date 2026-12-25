@@ -20,7 +20,7 @@ fn clean_allowed(name: &str) -> bool {
     ) {
         return true;
     }
-    name.ends_with(".md") || name.ends_with(".tar") || name == "SHA256SUMS" || name == "MANIFEST.json"
+    name.ends_with(".md") || name == "SHA256SUMS" || name == "MANIFEST.json"
 }
 
 fn copy_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
@@ -59,6 +59,7 @@ fn move_path(src: &Path, dst: &Path) -> std::io::Result<()> {
 pub fn run_clean_cli(argv: &[String]) -> i32 {
     let mut root = String::new();
     let mut archive = String::new();
+    let mut tar_dir = String::new();
     let mut dry = false;
     let mut force = false;
     let mut i = 0usize;
@@ -67,6 +68,14 @@ pub fn run_clean_cli(argv: &[String]) -> i32 {
         match a {
             "--archive" => {
                 archive = argv.get(i + 1).cloned().unwrap_or_default();
+                i += 2;
+            }
+            "--tar-dir" => {
+                if i + 1 >= argv.len() {
+                    err("--tar-dir 需要一个目录参数");
+                    return EX_USAGE;
+                }
+                tar_dir = argv[i + 1].clone();
                 i += 2;
             }
             "--dry-run" => {
@@ -94,7 +103,7 @@ pub fn run_clean_cli(argv: &[String]) -> i32 {
         }
     }
     if root.is_empty() {
-        err("usage: clean-delivery.sh <project-root> [--archive DIR] [--dry-run] [--force]");
+        err("usage: clean-delivery.sh <project-root> [--archive DIR] [--tar-dir DIR] [--dry-run] [--force]");
         return EX_USAGE;
     }
     if !Path::new(&root).is_dir() {
@@ -197,7 +206,18 @@ pub fn run_clean_cli(argv: &[String]) -> i32 {
         println!("[clean] 没有需要移动的非交付物");
     }
     println!("[clean] 运行 delivery-check.sh ...");
-    let rc = gate::run_gate_cli(&[root_abs.to_string_lossy().to_string()]);
+    let mut gate_args = vec![root_abs.to_string_lossy().to_string()];
+    if !tar_dir.is_empty() {
+        let p = PathBuf::from(&tar_dir);
+        let abs = if p.is_absolute() {
+            p
+        } else {
+            env::current_dir().unwrap_or_else(|_| PathBuf::from(".")).join(p)
+        };
+        gate_args.push("--tar-dir".to_string());
+        gate_args.push(abs.to_string_lossy().to_string());
+    }
+    let rc = gate::run_gate_cli(&gate_args);
     if rc == EX_OK {
         println!("CLEAN_DELIVERY: PASS");
     } else {

@@ -1,6 +1,8 @@
 # Playbook：漏洞复现与证据链
 
-先读 `$KIT/WORKFLOW.md`（契约），并 `bash "$KIT/scripts/config.sh" show` 看配置。
+先读 `$KIT/AGENT-CARD.md`，契约原文按需局部读 `$KIT/WORKFLOW.md`；并 `bash "$KIT/scripts/config.sh" show` 看配置。
+> Agent 运行时噪声脚本命令统一用 `bash "$KIT/scripts/brief-run.sh" -- <原命令>` 执行；退出码权威、
+> 末行哨兵保留、失败再看 detail（协议见 `references/agent-protocol.md`）。
 本文件只讲操作顺序。`$KIT` = 本 kit 目录 = `${CLAUDE_PLUGIN_ROOT}/kit`（插件 `vul`）。
 
 ## 0. 预检
@@ -145,12 +147,12 @@ clean 通过后**无需再单独跑** `delivery-check.sh`（仅当随后又手�
 
 `delivery-check.sh` 的 9 项（详见 `$KIT/references/delivery-naming.md`）：
 敏感字面量扫描、目录命名、POC/PCAP 命名、文档命名、MANIFEST schema（镜像 role/digest、
-`verified_on`、固件 provenance/emulation/checks/verification、顶层 tar 与 `tar_sha256`/`tar_bytes`、
-`FIRMWARE.md`、nonce；纯固件镜像允许 `cves: []`）、三件套与文件/报告一致性、证据完整性
-（SHA256SUMS / pcap 可解析非空 / nonce 绑定 / manifest 一致）、POC 协议静态检查、目录清洁
-（含隐藏项；顶层已登记 tar 为交付物，`.tar.sha256` 为残留）。
+`slimming` 瘦身审计、`verified_on`、固件 provenance/emulation/checks/verification、外部 tar 与
+`tar_sha256`/`tar_bytes` 匹配、`FIRMWARE.md`、nonce；纯固件镜像允许 `cves: []`）、三件套与文件/
+报告一致性、证据完整性（SHA256SUMS / pcap 可解析非空 / nonce 绑定 / manifest 一致）、POC 协议静态检查、
+目录清洁（含隐藏项；交付目录内禁止任何 tar，外部 tar 默认 sibling `<项目>_artifacts` 或 `--tar-dir`）。
 
-> 多镜像/固件镜像/声明 tar 的项目里，每条 CVE 的 `verified_on` 必须指向实际验证的镜像 digest；
+> 每条 CVE 的 `verified_on` 必须指向实际验证的镜像 digest；瘦身后的镜像必须重新验证再 `slim-audit.sh`；
 > 完整固件镜像单独走 `playbooks/firmware-image.md` 和 `firmware-verify.sh`，不要用旧 repro 的 PASS
 > 冒充已在 firmware 镜像上验证。
 

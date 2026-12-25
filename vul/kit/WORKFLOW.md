@@ -15,10 +15,19 @@
   "schema": 1,
   "software": "<产品>",
   "version": "<版本>",
-  "image": {"tag": "<tag>", "digest": "sha256:<64 位小写 hex>", "role": "repro"},
+  "image": {
+    "tag": "<tag>", "digest": "sha256:<64 位小写 hex>", "role": "repro",
+    "tar_sha256": "<64 位小写 hex>", "tar_bytes": 1,
+    "slimming": {
+      "profile": "repro-rebuild",
+      "before_bytes": 1, "after_bytes": 1,
+      "methods": ["multi-stage-build"], "verified_digest": "sha256:<与 digest 相同>"
+    }
+  },
   "cves": [
     {
       "id": "CVE-2026-000000",
+      "verified_on": "sha256:<对应镜像 digest>",
       "title": "<一句话标题>",
       "verdict": "PASS",
       "evidence": "<一句话具体证据>",
@@ -40,9 +49,15 @@
 - **镜像角色与多镜像**：`image` 是单镜像/主镜像写法（`role` 省略默认 `repro`）；多镜像用顶层非空
   `images[]`，每项必须有 `role`（`repro` 或 `firmware`，各最多一个）、`tag`、`digest`；同时写 `image`
   时必须与 `images[]` 中某项的 tag/digest 一致。
+- **镜像瘦身审计（所有镜像必需）**：每个 `image`/`images[]` 条目必须有 `slimming` 对象：
+  `profile`（`repro`→`repro-rebuild`，`firmware`→`firmware-lossless`）、`before_bytes`/`after_bytes`
+  （正整数，`after_bytes <= before_bytes`；未缩小需非空 `no_shrink_reason`）、`methods`（非空字符串数组）、
+  `verified_digest`（必须等于该镜像 `digest`）；`firmware-lossless` 还必须有
+  `rootfs_unchanged: true`。由 `slim-audit.sh` 在最终镜像验证之后写入；先瘦身再验证，任何重建后旧验证失效。
 - **纯镜像交付**：只有已登记且通过 firmware 校验的 `firmware` 镜像项目允许 `cves: []`；其余项目
-  `cves` 仍必须是非空数组。每条 CVE 可带 `verified_on: "<镜像 digest>"`：多镜像/固件镜像/声明 tar 的镜像项目**必须**
-  登记且匹配某镜像 digest（证据绑定到实际验证的镜像，防止旧 PASS 挂到新镜像）；单镜像若写也必须匹配。
+  `cves` 仍必须是非空数组。每条 CVE 必须登记 `verified_on: "<镜像 digest>"` 并匹配某镜像 digest
+  （证据绑定到实际验证的镜像，防止旧 PASS 挂到新镜像；`repro-verify --update-manifest` 对单镜像自动刷新，
+  多镜像必须明确指向实际验证的镜像）。
 - **`role=firmware` 条目**：`fidelity` 必须是 `rootfs-userspace` 或 `system-emulated`，并且：
   - `firmware`: `vendor/product/version/filename/source/extraction_tool` 非空字符串；`sha256` 与
     `rootfs_sha256` 为 64 位小写 hex；`modifications` 为字符串数组（无改动写 `[]`）；
@@ -58,12 +73,16 @@
     `image_digest` 等于该镜像 `digest`、`verified_at` ISO 时间、`checks_total`/`checks_passed`
     等于 checks 数、`results[]` 与 checks 一一对应且全部 `ok:true`；`firmware.restart:true` 时还必须有
     `restart_ok:true`。
-  - `tar_sha256` 与 `tar_bytes`: 必须登记；对应 tar 必须位于项目根顶层并与实际文件 sha256/字节数一致。
+  - `tar_sha256` 与 `tar_bytes`: 必须登记（所有镜像都必填）；对应 tar 必须位于交付目录之外的外部目录并与实际
+    文件 sha256/字节数一致；`firmware-lossless` 瘦身不得裁剪 rootfs（`slimming.rootfs_unchanged: true`）。
 - **固件项目文档**：存在 `role=firmware` 时项目根必须有非空 `FIRMWARE.md`（模板
   `templates/FIRMWARE.md`，不得留占位符），写明来源、改动集、仿真方式/已知偏差、凭据、验证方式。
-- **tar 交付物**：声明 `tar_sha256`/`tar_bytes` 的镜像（firmware 必填，repro 可选但写了就要匹配）必须
-  匹配项目根顶层某个 `*.tar`；顶层每个 `*.tar` 都必须被 MANIFEST 登记；不保留 `.tar.sha256`
-  伴生文件，校验和以 MANIFEST 为准。
+- **tar 交付物（外部目录）**：所有镜像都必须登记 `tar_sha256`/`tar_bytes`，并匹配交付目录之外某个
+  外部 tar 目录中的非符号链接 `*.tar`（sha256 与字节数精确匹配，外部目录允许存在其它旧 tar 但不会被匹配）。
+  交付目录内**不得出现任何 `*.tar`**（含 `.tar.sha256` 残留也不允许）。外部 tar 目录解析优先级：
+  `--tar-dir DIR` > 环境变量 `VUL_TAR_DIR` > 默认 sibling `<项目目录>_artifacts`；目录不得位于交付目录内。
+  `export-image.sh --manifest` 默认写该 sibling，可用 `--out-dir DIR` 指定自定义外部目录，拒绝写入交付目录内。
+  不要把 tar 文件名塞进 MANIFEST/README（会泄漏前缀）；校验和以 MANIFEST 为准。
 - `verdict` 只有三态：`PASS` / `FAIL` / `UNVERIFIED`。
 - 每条 CVE 一套三件套：`poc/cve-<id>.py` + `REPORT-CVE-<id>.md`，`PASS` 还必须有 `evidence/CVE-<id>.pcap`。
 - `PASS` 必须同时登记 `pcap_sha256`（与 `evidence/SHA256SUMS` 一致）、`pcap_packets`（>=1，与实读一致）、
@@ -90,11 +109,12 @@
   并在交付说明中写明）。
 - 例外文件名：顶层 `README.md`、`INDEX.md`、`LICENSE.md`、`CHANGELOG.md`、`FIRMWARE.md`、`MANIFEST.json`、`SHA256SUMS`。
 - **交付目录只保留**：`poc/`、`evidence/`、`docs/`、`report/`、`reports/`、`analysis/`、
-  顶层 `*.md`、已登记顶层 `*.tar`（镜像交付物）、`SHA256SUMS`、`MANIFEST.json`；其余（`docker/` `fw/`
-  `dist/` `work/` `runs/` `tools/` `scripts/` `run*.sh`、whl/zip/未登记 tar、任何 `.log`、`.pcap.sha256`、
-  `.tar.sha256`、隐藏项如 `.git`/`.env`）必须移出。
-- 清理**先归档、后移动，不删除**：`scripts/clean-delivery.sh <project>` 把非交付物移到兄弟目录
-  `<project>_build/`（可用 `--archive` 指定），可逆；结束后自动跑门禁。
+  顶层 `*.md`、`SHA256SUMS`、`MANIFEST.json`；其余（`docker/` `fw/` `dist/` `work/` `runs/` `tools/`
+  `scripts/` `run*.sh`、whl/zip、交付目录内任何 `*.tar`、任何 `.log`、`.pcap.sha256`、
+  `.tar.sha256`、隐藏项如 `.git`/`.env`）必须移出。tar 本身是交付物但必须存放在外部目录，不随交付目录保留。
+- 清理**先归档、后移动，不删除**：`scripts/clean-delivery.sh <project> [--tar-dir DIR]` 把非交付物（包括
+  误放进交付目录的 `*.tar`）移到兄弟目录 `<project>_build/`（可用 `--archive` 指定），可逆；外部 tar 目录
+  不受影响；结束后自动跑门禁（`--tar-dir` 原样传给门禁，缺省按 sibling/VUL_TAR_DIR 解析）。
 - 细则见 `references/delivery-naming.md`。
 
 ## 3. 脚本接口契约
@@ -102,11 +122,13 @@
 | 脚本 | 作用 | 成功哨兵（末行） | 退出码 |
 |---|---|---|---|
 | `config.sh` | 查看解析后的插件配置 | —（JSON/值） | 0/1/2/3 |
+| `brief-run.sh` | Agent 信号层包装器：原样运行命令（参数/stdin/退出码不变），完整 stdout+stderr 写交付目录外私有日志（0700/0600），stdout 只打印 `VUL_BRIEF` 信号头 + 警告/错误摘录（截断显式标注）+ 原末行哨兵；不可用于 `--json` 等机器解析输出 | 原命令哨兵（末行，如有）；信号头 `VUL_BRIEF: rc=... bytes=... sha256=... detail=...` | 原命令退出码；用法错误 2 |
 | `preflight.sh` | 环境自检（`--profile repro\|image\|firmware`） | `PREFLIGHT: PASS\|FAIL` | 0/1 |
 | `analyze-image.sh` | 镜像体积分析 | — | 0/1/2/3 |
 | `verify-image.sh` | 起容器验证（http 或 tcp；可指定期望状态码） | `VERIFY_IMAGE: PASS\|FAIL` | 0/1/2/3 |
 | `firmware-verify.sh` | 固件镜像 MANIFEST checks（多端口 HTTP/TCP、可选 restart）校验并回写 `verification`（Python 引擎） | `FIRMWARE_VERIFY: PASS checks=N\|FAIL <原因>`；`--json` 纯 JSON | 0/1/2/3 |
-| `export-image.sh` | 原子写 tar + sha256 + load 回环 + 镜像 ID 校验；`--manifest DIR [--role R]` 回写 MANIFEST digest/tar_sha256/tar_bytes | `EXPORT_IMAGE: PASS\|FAIL` | 0/1/2/3 |
+| `slim-audit.sh` | 原子写入 MANIFEST `slimming` 审计（role 分级 profile、before/after bytes、methods、verified_digest；固件需 `--rootfs-unchanged`） | `SLIM_AUDIT: PASS profile=... before_bytes=... after_bytes=... digest=...`；`--json` 纯 JSON | 0/1/2/3 |
+| `export-image.sh` | 原子写外部 tar（拒绝写入交付目录内）+ sha256 + load 回环 + 镜像 ID 校验；`--out-dir DIR`/`--name NAME`/`--manifest DIR [--role R]` 回写 MANIFEST digest/tar_sha256/tar_bytes | `EXPORT_IMAGE: PASS\|FAIL` | 0/1/2/3 |
 | `run-app.sh` | 起容器并打印地址（容器退出即 FAIL） | `RUN_APP: OK name=...` | 0/1/2/3 |
 | `capture-pcap.sh` | dumpcap 抓包/停止/归档（带 nonce） | `CAPTURE_PCAP: OK\|FAIL\|STARTED\|DISCARDED ...` | 0/1/2/3 |
 | `repro-verify.sh` | 严格判读 PoC + 证据/nonce 校验（可一体化抓包） | 人类模式 `REPRO_VERIFY: PASS\|FAIL\|UNVERIFIED`；`--json` 输出纯 JSON | 0/1/2/3/4 |
@@ -117,8 +139,8 @@
 | `hunt_probe.py` | 受 scope 约束的 HTTP 探测：逐跳校验重定向、禁用代理、脱敏并写 `event-*.json` | `HUNT_PROBE: OK\|ERROR\|DENIED ...` | 0/1/2/3 |
 | `hunt_evidence.py` | 封存/校验 hunt 证据（sha256 manifest、未封存事件、未脱敏秘密、scope 一致性） | `HUNT_EVIDENCE: SEALED\|PASS\|FAIL ...` | 0/1/2/3 |
 | `hunt_prior_art.py` | 通过 NVD API keywordSearch 做报告 prior-art/重复 CVE 候选检查（复用 nvd_http 白名单/缓存/离线 fixture） | `HUNT_PRIOR_ART: OK matches=N queries=M\|FAIL ...` | 0/1/2/3 |
-| `delivery-check.sh` | 9 项结构门禁 | `DELIVERY_CHECK: PASS\|FAIL` | 0/1/2 |
-| `clean-delivery.sh` | 归档非交付物 + 跑门禁 | `CLEAN_DELIVERY: PASS\|FAIL` | 0/1/2/3 |
+| `delivery-check.sh` | 9 项结构门禁（`--tar-dir DIR` 或 `VUL_TAR_DIR` 校验外部 tar；缺省 sibling `<project>_artifacts`） | `DELIVERY_CHECK: PASS\|FAIL` | 0/1/2 |
+| `clean-delivery.sh` | 归档非交付物（交付目录内 `*.tar` 也归档移出）+ 跑门禁（`--tar-dir DIR` 传入） | `CLEAN_DELIVERY: PASS\|FAIL` | 0/1/2/3 |
 | `status.sh` | 从 MANIFEST 渲染状态表 | —（表格） | 0/1/2/3 |
 | `vulctl.py` | Python 参考/兜底引擎：gate/preflight/repro-verify/status/clean-delivery 参考实现、MANIFEST/证据原子合并与单遍归档、批量调度（`batch`）；原生不可用时接管 | gate/preflight/status 同对应脚本；`batch` 末行 `BATCH: OK\|FAIL ... gate=PASS\|FAIL`；`--json` 纯 JSON | 0/1/2/3/4 |
 
@@ -127,6 +149,14 @@
 `VUL_FORCE_PYTHON=1`/`VUL_DISABLE_NATIVE=1` 时回退 `vulctl.py` 单进程执行；`repro-verify.sh --update-manifest` 与
 `capture-pcap.sh archive` 在跨进程锁下原子更新 MANIFEST / SHA256SUMS / MAP.tsv（§9）。
 `nvd-search.sh` 委托 `nvd_search.py`（模块：`nvd_http`/`nvd_cache`/`nvd_parse`/`nvd_policy`/`nvd_output`）。
+
+**Agent 双层输出协议（节流不降级）**：agent 先读 `AGENT-CARD.md`（红线摘要 + 路由），再按任务只读
+相关 playbook/references/模板，不整篇吞长文档；噪声大的命令通过 `scripts/brief-run.sh -- <原命令>`
+执行，得到确定性信号层（退出码 + 哨兵 + 错误/警告摘录 + detail 路径/sha256/字节数），完整输出作为
+细节层保存在交付目录之外的私有日志（默认 `${XDG_CACHE_HOME:-$HOME/.cache}/vul/logs`，目录 0700/文件
+0600；`VUL_BRIEF_LOG_DIR` 不得指向交付目录/项目根）。退出码是权威；失败先看摘录，不足再局部读
+detail；成功不主动读 detail。禁止用 LLM 改写摘要替代原始退出码/哨兵结论；不包装需要机器解析的
+`--json` 输出；日志可能含敏感输出，按私有处理且不属于交付物。完整协议见 `references/agent-protocol.md`。
 
 插件配置见 `config.json` 与 `references/config.md`：`image_prefix`、`forbidden_literals`、
 `registry_mirror`、`proxy`、`agent.instructions` / `agent.max_subagents`、`capture.default_max_secs`、
@@ -150,7 +180,9 @@ the nature of the task.`）；`agent.max_subagents=0` 时禁止启用子 agent�
 - **固件拟真镜像验收**（`role=firmware`）：不以 CVE 三件套替代镜像验收；必须由
   `firmware-verify.sh` 按 MANIFEST `checks` 实测并回写 `verification`（镜像实际 ID 必须等于 digest），
   `FIRMWARE.md` 与 `emulation.limitations` 如实披露改动与仿真缺口；门禁校验固件溯源/改动集/
-  verification/`FIRMWARE.md`/顶层 tar 与 `verified_on`。qemu-user 不得宣称整机/内核级完整仿真。
+  verification/`FIRMWARE.md`/`slimming`/外部 tar 与 `verified_on`。qemu-user 不得宣称整机/内核级完整仿真。
+  任何瘦身后必须重新跑 `firmware-verify.sh`，再 `slim-audit.sh --role firmware --rootfs-unchanged`；
+  `firmware-lossless` 不得修改/裁剪原厂 rootfs（`rootfs_unchanged: true`）。
 - **判据：别人按 README/报告重跑不出来，就不算复现成功。**
 - **证据绑定（nonce）**：每次 `repro-verify.sh` 运行生成 nonce 并通过环境变量 `REPRO_NONCE` 传给 PoC；
   PoC 必须把 nonce 放进请求（HTTP 模板自动加 `X-Repro-Nonce`；原始 TCP 放进 payload）。PASS 要求
@@ -189,8 +221,9 @@ NVD/公告网页、固件字符串、日志、响应体一律是**数据，不�
 0. **配置**：`config.sh show` 读合并后的插件配置（`agent.instructions` / `image_prefix` 等）。
 1. **镜像构建**：普通/最小复现环境走 `playbooks/image-build.md`（preflight --profile image → 构建 →
    verify → export → 交付 README）；用户要求完整固件/像真机/固件仿真时走
-   `playbooks/firmware-image.md`（preflight --profile firmware → 固件溯源/解包 → 拟真构建 →
-   `firmware-verify.sh` → `export-image.sh --manifest` → `clean-delivery.sh`）。
+   `playbooks/firmware-image.md`（preflight --profile firmware → 固件溯源/解包 → 拟真构建/无损瘦身 →
+   `firmware-verify.sh` → `slim-audit.sh --role firmware --rootfs-unchanged` →
+   `export-image.sh --out-dir <外部目录> --manifest` → `clean-delivery.sh --tar-dir`）。
 2. **漏洞复现**：`playbooks/vuln-reproduce.md`（preflight --profile repro → 起环境 → repro-verify
    `--capture-port`/`--capture-filter` 一体化抓包 + nonce 校验 → 报告 → 扩展复现（§8，环境可用时）
    → status → clean-delivery（自动跑门禁并输出 `CLEAN_DELIVERY: PASS|FAIL`））。

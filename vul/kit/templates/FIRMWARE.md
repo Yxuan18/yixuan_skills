@@ -37,6 +37,11 @@
 - 默认凭据：<账号/口令；说明仅限受控实验环境>
 - 重置与持久化：<删除容器即重置 / 卷持久化说明>
 
+## 瘦身审计（slimming）
+
+- profile：firmware-lossless；rootfs_unchanged：true（只做承载层/构建残留清理，不得裁剪原厂 rootfs）
+- 瘦身前后字节数与方法：<填写：与 MANIFEST.image.slimming / images[].slimming 一致；含 --rootfs-unchanged 登记>
+
 ## 验证方式与结果
 
 - 固件验收命令：`scripts/firmware-verify.sh <image> --project . --update-manifest`

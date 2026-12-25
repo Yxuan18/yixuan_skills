@@ -269,10 +269,8 @@ fn merge_manifest_entry(a: &MergeArgs) -> i32 {
             Value::String(a.discovered_from.to_string()),
         );
     }
-    if !entry.get("verified_on").map(|v| v.is_string()).unwrap_or(false) {
-        if let Some(d) = &primary_digest {
-            entry.insert("verified_on".to_string(), Value::String(d.clone()));
-        }
+    if let Some(d) = &primary_digest {
+        entry.insert("verified_on".to_string(), Value::String(d.clone()));
     }
     if a.verdict == "PASS" {
         entry.insert(

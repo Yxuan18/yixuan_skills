@@ -8,20 +8,24 @@
 ```
 $KIT/                         # 本目录
 ├── WORKFLOW.md               # 唯一真源：交付契约 / 命名 / 脚本接口 / 证据 / 安全 / 诚实原则
+├── AGENT-CARD.md             # 紧凑执行卡：红线摘要 + 按任务路由（先读，再按需读细节）
 ├── playbooks/
-│   ├── image-build.md        # 通用/最小复现镜像：构建 → 验证 → 导出
-│   ├── firmware-image.md     # 完整固件/像真机镜像：溯源 → 解包/仿真 → firmware-verify → tar → 门禁
+│   ├── image-build.md        # 通用/最小复现镜像：构建 → 验证 → 瘦身审计 → 导出外部 tar
+│   ├── firmware-image.md     # 完整固件/像真机镜像：溯源 → 解包/仿真 → firmware-verify → slim-audit → 外部 tar → 门禁
 │   ├── vuln-reproduce.md     # 起环境 → 抓包 → PoC → 验证 → 报告 → 门禁
 │   └── vuln-hunt.md          # 漏洞挖掘：攻击面/功能点逐个排查 → 4 worker → CVE 提交规范报告
-├── references/               # 按需展开的细则（config、命名、环境、固件仿真、瘦身、LAMP、CLI 安装、README）
+├── references/               # 按需展开的细则（config、命名、环境、固件仿真、瘦身、agent 输出协议、LAMP、CLI 安装、README）
 ├── scripts/                  # 全部可执行脚本（统一退出码 + 稳定哨兵，见 WORKFLOW §3）
 │   ├── lib.sh                # bash 公共函数（ID_ERE、pcap_packets、config 访问）
+│   ├── brief-run.sh          # Agent 信号层包装器：原样执行命令 + 私有 detail 日志 + 紧凑信号输出
 │   ├── vul_common.py         # 唯一实现：ID 正则 / 单遍 pcap_probe(pcapng) / SHA256SUMS / nonce
 │   ├── vul_config.py         # 配置合并与读取（config.json + 用户配置 + $VUL_CONFIG）
 │   ├── vulctl.py             # 单进程引擎：gate/preflight/repro-verify/status/clean-delivery +
 │   │                         #   原子合并/流式归档 + batch 调度（合并后统一门禁）
 │   ├── config.sh             # 配置查看入口
 │   ├── firmware-verify.sh    # 固件镜像验收（MANIFEST checks → verification 回写）
+│   ├── slim-audit.sh         # 瘦身审计回写 MANIFEST slimming（role 分级 profile / bytes / methods / digest）
+│   ├── export-image.sh       # 原子导出外部 tar（拒绝交付目录内），回写 digest/tar_sha256/tar_bytes
 │   ├── nvd_search.py         # NVD / CVE.org 扩展检索入口（编排/合并）
 │   ├── cveorg_search.py      # CVE.org restapiv1/search + cveawg 详情适配（CVE JSON 5.x）
 │   ├── nvd_http.py           # 网络访问/白名单/重定向/离线 fixture/缓存接入
@@ -76,8 +80,8 @@ $KIT/                         # 本目录
 `gate`/`status`/`repro` 内部直接调用。
 
 仍为 Python：`vulctl.py` 的 `merge-entry`/`merge-evidence`/`evidence-archive`/`capture-stop`/
-`batch`（并发合并与调度逻辑）、`firmware-verify`（固件 checks 运行/回写）与 `register-image`
-（tar 绑定 MANIFEST）、`nvd_*.py`/`cveorg_search.py`（网络与缓存）、`hunt_*.py`
+`batch`（并发合并与调度逻辑）、`firmware-verify`（固件 checks 运行/回写）、`register-image`
+（tar 绑定 MANIFEST）与 `slim-audit`（瘦身审计回写）、`nvd_*.py`/`cveorg_search.py`（网络与缓存）、`hunt_*.py`
 （scope、HTTP 探测、证据封存、计划与报告校验——低频且正则/校验规则密集），以及
 `vul_common.py` 的全部 in-process 参考实现。
 
@@ -104,11 +108,17 @@ Linux 上复现同类产物。修改 `native/` 后必须同时更新 `bin/` 中�
 bash "$KIT/scripts/preflight.sh" --profile image   # 构建流程；复现流程用 --profile repro
 bash "$KIT/scripts/config.sh" show                 # 当前生效配置
 bash "$KIT/tests/run-tests.sh"                     # 末行 TESTS: PASS n/n
+
+# Agent 侧节流用法（完整输出在交付目录外的私有日志，退出码/末行哨兵不变）
+bash "$KIT/scripts/brief-run.sh" -- bash "$KIT/scripts/delivery-check.sh" <project> [--tar-dir DIR]
 ```
 
 ## 维护
 
-- 改规则：只改 `WORKFLOW.md`；细则改 `references/`；不要在 playbook 里复制一套冲突规则。
+- 改规则：只改 `WORKFLOW.md`；细则改 `references/`；不要在 playbook 里复制一套冲突规则。`AGENT-CARD.md`
+  只是摘要与路由，必须随 `WORKFLOW.md` 同步并保持引用的路径存在（测试会校验）。
+- 输出协议：`brief-run.sh` 只做确定性信号层/细节层分离，不改变原脚本输出契约；保持退出码权威、
+  错误摘要不静默截断、日志在交付目录外且 0700/0600；不要用它包装 `--json` 输出。
 - 改脚本：保持统一退出码（0/1/2/3/4）与末行哨兵；改完必须跑 `tests/run-tests.sh`。
 - ID 正则、pcap 解析、SHA256SUMS 解析的 Python 真源在 `vul_common.py`；原生实现位于
   `native/src/{pcap,gate,status,repro,guard,config,preflight}.rs`，两者必须保持等价并用

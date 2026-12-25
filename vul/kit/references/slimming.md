@@ -1,11 +1,45 @@
-# 镜像瘦身
+# 镜像瘦身（slimming 审计合约）
 
-> **不适用于完整固件/拟真镜像**（`role=firmware`）：用户要求完整固件、像真机、原厂 rootfs 时，
-> 不要裁剪/删包/合并层破坏固件完整性；体积大是预期成本。见 `references/firmware-emulation.md`。
+目标：在不影响镜像功能的前提下尽量减小体积，并在 MANIFEST 留下可复核的瘦身审计。
+**所有镜像交付必填 `slimming`**，由 `slim-audit.sh` 在最终验证之后原子写入。
 
-目标：体积能压则压。汇报时给出 `docker images` 的 SIZE 前后对比。
+## 硬规则（第一性原理）
 
-## 按收益排序
+1. **先瘦身，后验证，再交付**：任何镜像重建、文件改动、底座变化都会改变 digest；旧验证/旧 PASS
+   不得挂到新镜像。最终镜像必须重新跑 `verify-image.sh`（repro）或
+   `firmware-verify.sh --update-manifest`（firmware），再执行 `slim-audit.sh`，其
+   `verified_digest` 必须等于镜像 digest。
+2. **两条轨道，不得混用**：
+   - `role=repro` → `profile: repro-rebuild`。允许在 Dockerfile/构建阶段做破坏性优化（多阶段、
+     换 slim 底座、`--no-install-recommends`、同层清理、裁包），但最终必须通过漏洞复现验证。
+   - `role=firmware` → `profile: firmware-lossless`。**不得裁剪/删改原厂 rootfs 内的任何文件/包/
+     文档/locale/库**，必须登记 `rootfs_unchanged: true` 并保持 `firmware.rootfs_sha256` 不变；
+     只允许瘦承载层：用最小底座/scratch 只装 qemu 与 rootfs、去掉构建缓存/解包残留/不属于 rootfs
+     的中间层、减少无效层。若确实要改 rootfs，那是新固件变体：改 `firmware.modifications` 与
+     `FIRMWARE.md` 并重新验收，不能称为 lossless。
+3. **审计必须可核对**：`slimming` 必填 `profile`、`before_bytes`、`after_bytes`（正整数）、
+   `methods`（非空字符串数组）、`verified_digest`（等于镜像 digest）；`after_bytes` 不得大于
+   `before_bytes`；未缩小（相等）必须登记非空 `no_shrink_reason`；`firmware-lossless` 必须有
+   `rootfs_unchanged: true`。数字用 `docker image inspect --format '{{.Size}}'` 实测，不靠估算。
+4. **不伪造/跳过审计**：门禁缺失或不合规直接 FAIL；`slim-audit.sh --after-bytes` 省略时会实际
+   读取 docker image size，固件还会校验 `verification.ok/image_digest`，repro 会校验当前 digest
+   已有 CVE `verified_on` 绑定。
+
+## 操作顺序
+
+```bash
+"$KIT/scripts/analyze-image.sh" <image>              # 找大头，按建议改 Dockerfile/构建
+# 重建/瘦身最终镜像后重新验证：
+"$KIT/scripts/verify-image.sh" <slim-image> ...      # repro（或 repro-verify 重跑 PoC）
+"$KIT/scripts/firmware-verify.sh" <slim-image> --project . --update-manifest --wait 60
+# 写瘦身审计（repro；after 省略会自动 inspect 镜像大小）
+"$KIT/scripts/slim-audit.sh" --project . --before-bytes <N> --methods "multi-stage,slim-base"
+# 固件必须显式确认 lossless：
+"$KIT/scripts/slim-audit.sh" --project . --role firmware --before-bytes <N> \
+    --methods "scratch-carrier,drop-build-cache" --rootfs-unchanged
+```
+
+## 按收益排序的手段（repro 重建）
 
 | 手段 | 典型收益 |
 |---|---|
@@ -33,7 +67,7 @@ builder stage 编译扩展 → 只把 `php` 二进制 + `libphp.so` + 扩展 `.s
 
 - `strip` 通常零收益（官方二进制已 `-g0`）
 - `--squash` 多数环境未开 experimental；buildkit 的 `--output type=docker` 可以再压
-  一层，但会丢层缓存，只在体积确实需要时用
+  一层，但会丢层缓存，只在体积确实需要时用；且不能替代 `slim-audit`/重新验证
 
 ## 裁包前先验证依赖还在
 

@@ -70,7 +70,7 @@ static ISO_VERIFIED_RE: LazyLock<Regex> =
 const IMAGE_ROLES: &[&str] = &["repro", "firmware"];
 const FIRMWARE_MD_PLACEHOLDERS: &[&str] = &[
     "<原厂固件", "<固件版本", "<厂商", "<产品", "<仿真方式", "<已知偏差",
-    "<填写", "TODO",
+    "<瘦身", "<填写", "TODO",
 ];
 static VERDICT_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"复现结果[：:]\s*\**\s*(PASS|FAIL|UNVERIFIED)").unwrap()
@@ -406,6 +406,105 @@ fn validate_verification(
     }
 }
 
+fn validate_slimming(
+    obj: &serde_json::Map<String, Value>,
+    label: &str,
+    errs: &mut Vec<String>,
+    role: &str,
+    digest: Option<&str>,
+) {
+    let expected = match role {
+        "repro" => Some("repro-rebuild"),
+        "firmware" => Some("firmware-lossless"),
+        _ => None,
+    };
+    let Some(expected) = expected else { return; };
+    let Some(sl) = obj.get("slimming").and_then(|v| v.as_object()) else {
+        errs.push(format!(
+            "{}.slimming 缺失：镜像交付必须登记瘦身审计（profile/before_bytes/after_bytes/methods/verified_digest）",
+            label
+        ));
+        return;
+    };
+    let profile = sl.get("profile").and_then(|v| v.as_str());
+    if profile != Some(expected) {
+        let actual = sl.get("profile").map(py_repr).unwrap_or_else(|| "None".to_string());
+        errs.push(format!(
+            "{}.slimming.profile 对 role={} 必须是 {}（实际 {}）",
+            label, role, expected, actual
+        ));
+    }
+    let before = sl.get("before_bytes").and_then(|v| v.as_i64());
+    let after = sl.get("after_bytes").and_then(|v| v.as_i64());
+    let before_ok = before.map(|n| n > 0).unwrap_or(false);
+    let after_ok = after.map(|n| n > 0).unwrap_or(false);
+    if !before_ok {
+        errs.push(format!("{}.slimming.before_bytes 必须是正整数", label));
+    }
+    if !after_ok {
+        errs.push(format!("{}.slimming.after_bytes 必须是正整数", label));
+    }
+    if before_ok && after_ok {
+        let (b, a) = (before.unwrap(), after.unwrap());
+        if a > b {
+            errs.push(format!(
+                "{}.slimming.after_bytes ({}) 不能大于 before_bytes ({})",
+                label, a, b
+            ));
+        } else if a == b && nonempty_str(sl.get("no_shrink_reason")).is_none() {
+            errs.push(format!(
+                "{}.slimming.after_bytes 未小于 before_bytes，必须登记 no_shrink_reason",
+                label
+            ));
+        }
+    }
+    if sl.contains_key("no_shrink_reason") && nonempty_str(sl.get("no_shrink_reason")).is_none() {
+        errs.push(format!(
+            "{}.slimming.no_shrink_reason 必须是非空字符串",
+            label
+        ));
+    }
+    let methods_ok = sl.get("methods").and_then(|v| v.as_array()).map(|a| {
+        !a.is_empty()
+            && a.iter().all(|x| x.as_str().map(|s| !s.trim().is_empty()).unwrap_or(false))
+    }).unwrap_or(false);
+    if !methods_ok {
+        errs.push(format!(
+            "{}.slimming.methods 必须是非空字符串数组（至少一项瘦身手段）",
+            label
+        ));
+    }
+    let vd = sl.get("verified_digest").and_then(|v| v.as_str());
+    let vd_ok = vd.map(|s| DIGEST_RE.is_match(s)).unwrap_or(false);
+    if !vd_ok {
+        errs.push(format!(
+            "{}.slimming.verified_digest 必须是 sha256:<64 位小写 hex>",
+            label
+        ));
+    } else if let Some(d) = digest {
+        if vd != Some(d) {
+            errs.push(format!(
+                "{}.slimming.verified_digest 必须等于该镜像 digest（防止瘦身审计挂到未重验镜像）",
+                label
+            ));
+        }
+    }
+    let ru = sl.get("rootfs_unchanged");
+    if profile == Some("firmware-lossless") {
+        if ru.and_then(|v| v.as_bool()) != Some(true) {
+            errs.push(format!(
+                "{}.slimming.rootfs_unchanged 在 firmware-lossless 下必须为 true（不得裁剪固件 rootfs）",
+                label
+            ));
+        }
+    } else if ru.is_some() && !ru.map(|v| v.is_boolean()).unwrap_or(false) {
+        errs.push(format!(
+            "{}.slimming.rootfs_unchanged 必须是布尔值",
+            label
+        ));
+    }
+}
+
 fn validate_image_object(
     e: &Value,
     label: &str,
@@ -448,22 +547,19 @@ fn validate_image_object(
         }
     };
     let fidelity = obj.get("fidelity").and_then(|v| v.as_str());
-    let has_tar_decl = obj.contains_key("tar_sha256") || obj.contains_key("tar_bytes");
     let tar_sha = obj.get("tar_sha256").and_then(|v| v.as_str()).filter(|s| HEX64_RE.is_match(s)).map(|s| s.to_string());
     let tar_bytes = obj.get("tar_bytes").and_then(|v| v.as_i64()).filter(|n| *n > 0);
     let mut tar_info: Option<(String, i64)> = None;
-    if role == "firmware" || has_tar_decl {
-        let sha_ok = tar_sha.is_some();
-        let bytes_ok = tar_bytes.is_some();
-        if !sha_ok {
-            errs.push(format!("{}.tar_sha256 必须是 64 位小写 hex（firmware 镜像必填）", label));
-        }
-        if !bytes_ok {
-            errs.push(format!("{}.tar_bytes 必须是正整数（firmware 镜像必填）", label));
-        }
-        if sha_ok && bytes_ok {
-            tar_info = Some((tar_sha.clone().unwrap(), tar_bytes.unwrap()));
-        }
+    let sha_ok = tar_sha.is_some();
+    let bytes_ok = tar_bytes.is_some();
+    if !sha_ok {
+        errs.push(format!("{}.tar_sha256 必须是 64 位小写 hex（镜像交付必填）", label));
+    }
+    if !bytes_ok {
+        errs.push(format!("{}.tar_bytes 必须是正整数（镜像交付必填）", label));
+    }
+    if sha_ok && bytes_ok {
+        tar_info = Some((tar_sha.clone().unwrap(), tar_bytes.unwrap()));
     }
     if role == "repro" {
         if let Some(fid) = fidelity {
@@ -581,6 +677,7 @@ fn validate_image_object(
             validate_verification(e, label, errs, digest.as_deref(), &raw_checks, &check_names, fw);
         }
     }
+    validate_slimming(obj, label, errs, &role, if digest_ok { digest.as_deref() } else { None });
     let is_firmware = role == "firmware";
     Some(ImageInfo {
         role,
@@ -644,28 +741,64 @@ fn validate_images_spec(m: &Value, errs: &mut Vec<String>) -> Vec<ImageInfo> {
     infos
 }
 
-fn validate_tar_delivery(root_abs: &Path, infos: &[ImageInfo], errs: &mut Vec<String>) {
+fn validate_tar_delivery(root_abs: &Path, infos: &[ImageInfo], tar_dir: &Path, errs: &mut Vec<String>) {
+    if let Ok(rd) = fs::read_dir(root_abs) {
+        for e in rd.flatten() {
+            let fn_name = e.file_name().to_string_lossy().to_string();
+            if fn_name.ends_with(".tar") {
+                errs.push(format!(
+                    "交付目录内不得放 tar（移到交付目录外并用 --tar-dir 指定）: {}",
+                    fn_name
+                ));
+            }
+        }
+    }
     let mut declared: Vec<(String, String, i64)> = Vec::new();
     for i in infos {
         if let Some((sha, b)) = &i.tar {
             declared.push((i.role.clone(), sha.clone(), *b));
         }
     }
-    let mut entries: Vec<String> = Vec::new();
-    if let Ok(rd) = fs::read_dir(root_abs) {
-        for e in rd.flatten() {
-            entries.push(e.file_name().to_string_lossy().to_string());
+    if declared.is_empty() {
+        return;
+    }
+    let root_real = fs::canonicalize(root_abs).unwrap_or_else(|_| root_abs.to_path_buf());
+    let td_real = fs::canonicalize(tar_dir).unwrap_or_else(|_| tar_dir.to_path_buf());
+    if td_real == root_real || td_real.starts_with(&root_real) {
+        errs.push(format!(
+            "外部 tar 目录不能在交付目录内: {}（tar 必须放在交付目录之外）",
+            tar_dir.display()
+        ));
+        return;
+    }
+    if !tar_dir.is_dir() {
+        errs.push(format!(
+            "外部 tar 目录不存在或不是目录: {}（用 --tar-dir DIR 或 VUL_TAR_DIR 指定）",
+            tar_dir.display()
+        ));
+        return;
+    }
+    let mut tnames: Vec<String> = Vec::new();
+    match fs::read_dir(tar_dir) {
+        Ok(rd) => {
+            for e in rd.flatten() {
+                tnames.push(e.file_name().to_string_lossy().to_string());
+            }
+        }
+        Err(e) => {
+            errs.push(format!("无法读取外部 tar 目录 {}: {}", tar_dir.display(), e));
+            return;
         }
     }
-    entries.sort();
+    tnames.sort();
     let mut computed: Vec<(String, String, i64)> = Vec::new();
-    for fn_name in entries {
+    for fn_name in tnames {
         if !fn_name.ends_with(".tar") {
             continue;
         }
-        let p = root_abs.join(&fn_name);
+        let p = tar_dir.join(&fn_name);
         if fs::symlink_metadata(&p).map(|m| m.file_type().is_symlink()).unwrap_or(false) {
-            errs.push(format!("顶层 tar 不能是符号链接: {}", fn_name));
+            errs.push(format!("外部 tar 不能是符号链接: {}", fn_name));
             continue;
         }
         if !p.is_file() {
@@ -676,22 +809,23 @@ fn validate_tar_delivery(root_abs: &Path, infos: &[ImageInfo], errs: &mut Vec<St
                 let b = fs::metadata(&p).map(|m| m.len() as i64).unwrap_or(-1);
                 computed.push((fn_name, h, b));
             }
-            Err(e) => errs.push(format!("无法读取顶层 tar {}: {}", fn_name, e)),
+            Err(e) => errs.push(format!("无法读取外部 tar {}: {}", fn_name, e)),
         }
     }
     for (role, sha, nbytes) in &declared {
         let matched = computed.iter().any(|(_, h, b)| h == sha && b == nbytes);
         if !matched {
             if let Some((same_name, _, _)) = computed.iter().find(|(_, h, _)| h == sha) {
-                errs.push(format!("镜像 role={} 声明的 tar_bytes={} 与实际 {} 大小不一致", role, nbytes, same_name));
+                errs.push(format!(
+                    "镜像 role={} 声明的 tar_bytes={} 与实际 {} 大小不一致",
+                    role, nbytes, same_name
+                ));
             } else {
-                errs.push(format!("镜像 role={} 声明的 tar 未在项目根找到（sha256={}, bytes={}）", role, sha, nbytes));
+                errs.push(format!(
+                    "镜像 role={} 声明的 tar 未在外部 tar 目录找到（sha256={}, bytes={}；目录 {}，可用 --tar-dir 指定）",
+                    role, sha, nbytes, tar_dir.display()
+                ));
             }
-        }
-    }
-    for (fn_name, h, b) in &computed {
-        if !declared.iter().any(|(_, sha, nbytes)| h == sha && b == nbytes) {
-            errs.push(format!("顶层 tar {} 未在 MANIFEST 登记（tar_sha256 不匹配任何镜像）", fn_name));
         }
     }
 }
@@ -719,10 +853,22 @@ fn validate_firmware_md(root_abs: &Path, infos: &[ImageInfo], errs: &mut Vec<Str
 
 fn gate_impl(argv: &[String]) -> i32 {
     let mut root_s = ".".to_string();
+    let mut tar_arg: Option<String> = None;
     let mut positional = 0;
-    for a in argv {
+    let mut i = 0usize;
+    while i < argv.len() {
+        let a = argv[i].as_str();
         if a == "-h" || a == "--help" {
             return EX_OK;
+        }
+        if a == "--tar-dir" {
+            if i + 1 >= argv.len() {
+                err("--tar-dir 需要一个目录参数");
+                return EX_USAGE;
+            }
+            tar_arg = Some(argv[i + 1].clone());
+            i += 2;
+            continue;
         }
         if a.starts_with('-') {
             err(&format!("未知参数: {}", a));
@@ -733,7 +879,8 @@ fn gate_impl(argv: &[String]) -> i32 {
             err(&format!("多余参数: {}", a));
             return EX_USAGE;
         }
-        root_s = a.clone();
+        root_s = a.to_string();
+        i += 1;
     }
     let root = PathBuf::from(&root_s);
     if !root.is_dir() {
@@ -745,6 +892,27 @@ fn gate_impl(argv: &[String]) -> i32 {
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_default();
+    let tar_dir: PathBuf = if let Some(t) = tar_arg {
+        let p = PathBuf::from(t);
+        if p.is_absolute() {
+            p
+        } else {
+            env::current_dir().unwrap_or_else(|_| PathBuf::from(".")).join(p)
+        }
+    } else if let Ok(t) = env::var("VUL_TAR_DIR") {
+        if !t.is_empty() {
+            let p = PathBuf::from(t);
+            if p.is_absolute() {
+                p
+            } else {
+                env::current_dir().unwrap_or_else(|_| PathBuf::from(".")).join(p)
+            }
+        } else {
+            PathBuf::from(format!("{}_artifacts", root_abs.to_string_lossy()))
+        }
+    } else {
+        PathBuf::from(format!("{}_artifacts", root_abs.to_string_lossy()))
+    };
     let mut bad = false;
 
     // 1) forbidden literal scan
@@ -1037,7 +1205,7 @@ fn gate_impl(argv: &[String]) -> i32 {
                 }
                 Some(Value::Null) | None => {
                     if need_bind {
-                        errs.push(format!("{}: 多镜像/固件镜像/声明 tar 的镜像项目必须登记 verified_on=<对应镜像 digest>", cid));
+                        errs.push(format!("{}: 每条 CVE 必须登记 verified_on=<对应镜像 digest>", cid));
                     }
                 }
                 Some(other) => errs.push(format!(
@@ -1072,7 +1240,7 @@ fn gate_impl(argv: &[String]) -> i32 {
             }
         }
         validate_firmware_md(&root_abs, &images_infos, &mut errs);
-        validate_tar_delivery(&root_abs, &images_infos, &mut errs);
+        validate_tar_delivery(&root_abs, &images_infos, &tar_dir, &mut errs);
         for e in &errs {
             err(&format!("✗ {}", e));
         }
@@ -1569,7 +1737,7 @@ fn gate_impl(argv: &[String]) -> i32 {
     }
 
     // 9) cleanliness
-    println!("== [9/9] 交付目录清洁（只保留 PCAP/POC/文档/清单/镜像 tar；无隐藏项 / .log / .pcap.sha256 / .tar.sha256）==");
+    println!("== [9/9] 交付目录清洁（只保留 PCAP/POC/文档/清单；tar 在外部目录；无隐藏项 / .log / .pcap.sha256 / .tar.sha256）==");
     let mut bad9 = false;
     for p in walk_files(&root_abs, true) {
         let relp = rel(&root_abs, &p);
@@ -1597,14 +1765,19 @@ fn gate_impl(argv: &[String]) -> i32 {
         if is_dir && allowed_top.contains(&e.as_str()) {
             continue;
         }
-        if !is_dir && (e.ends_with(".md") || e.ends_with(".tar") || e == "SHA256SUMS" || e == "MANIFEST.json") {
+        if !is_dir && (e.ends_with(".md") || e == "SHA256SUMS" || e == "MANIFEST.json") {
             continue;
         }
-        if e.starts_with('.') {
+        if e.ends_with(".tar") {
+            err(&format!(
+                "✗ 交付目录内不得放 tar（移到交付目录外并用 --tar-dir 指定）: {}",
+                e
+            ));
+        } else if e.starts_with('.') {
             err(&format!("✗ 隐藏项不得留在交付目录: {} — 用 clean-delivery.sh 归档", e));
         } else {
             err(&format!(
-                "✗ 非交付物残留: {} — 只保留 PCAP/POC/文档/清单/已登记的镜像 tar；用 clean-delivery.sh 归档",
+                "✗ 非交付物残留: {} — 只保留 PCAP/POC/文档/清单；用 clean-delivery.sh 归档",
                 e
             ));
         }

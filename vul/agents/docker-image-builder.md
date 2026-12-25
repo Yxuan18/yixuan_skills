@@ -31,19 +31,39 @@ model: inherit
      默认派出的 worker 数（有效值 = `min(hunt.subagents, agent.max_subagents)`，上限为 0 时主 agent
      串行并标注降级）。详见 WORKFLOW.md §10。
    配置键说明见 `$KIT/references/config.md`。
-1. 读 `$KIT/WORKFLOW.md` —— 唯一真源：MANIFEST 契约、命名、脚本接口与退出码、证据规则、
-   安全边界、诚实原则。
-2. 跑环境预检：`bash "$KIT/scripts/preflight.sh" --profile <repro|image|firmware>`，末行须 `PREFLIGHT: PASS`；
-   不通过先按输出解决或如实告知用户缺什么。普通镜像构建用 `--profile image`，完整固件拟真镜像用
-   `--profile firmware`（另检查解包工具/qemu-user），漏洞复现用 `--profile repro`；
-   漏洞挖掘（hunt）若需要起容器/抓包复现则用 `--profile repro`，若纯 URL/源码排查且环境缺 Docker/抓包依赖，
-   记录缺项后仅用本地已有工具在授权范围内继续，不把环境缺项当作漏洞结论。
-3. 按任务读对应 playbook（细则按需读 `$KIT/references/`，模板在 `$KIT/templates/`）：
-   - 通用/最小复现镜像构建 / 瘦身 / 导出：`$KIT/playbooks/image-build.md`
+1. 先读 `$KIT/AGENT-CARD.md`（紧凑执行卡：红线摘要 + 按任务路由），再只读与任务相关的
+   playbook / references 章节 / 模板；`$KIT/WORKFLOW.md` 是唯一真源：MANIFEST 契约、命名、
+   脚本接口与退出码、证据规则、安全边界、诚实原则，需要契约原文时按路由表局部读取，不要整篇吞。
+   输出协议见 `$KIT/references/agent-protocol.md`。
+2. 跑环境预检（噪声命令用信号层执行器，退出码权威、末行哨兵保留）：
+   `bash "$KIT/scripts/brief-run.sh" -- bash "$KIT/scripts/preflight.sh" --profile <repro|image|firmware>`，
+   末行须 `PREFLIGHT: PASS`；不通过先按信号层错误行/详情解决或如实告知用户缺什么。普通镜像构建用
+   `--profile image`，完整固件拟真镜像用 `--profile firmware`（另检查解包工具/qemu-user），漏洞复现用
+   `--profile repro`；漏洞挖掘（hunt）若需要起容器/抓包复现则用 `--profile repro`，若纯 URL/源码排查
+   且环境缺 Docker/抓包依赖，记录缺项后仅用本地已有工具在授权范围内继续，不把环境缺项当作漏洞结论。
+3. 按路由表读对应 playbook（细则按需读 `$KIT/references/`，模板在 `$KIT/templates/`）：
+   - 通用/最小复现镜像构建 / 瘦身 / 导出：`$KIT/playbooks/image-build.md`（细则
+     `$KIT/references/slimming.md`）
    - 完整固件 / 像真机 / qemu 固件仿真镜像：`$KIT/playbooks/firmware-image.md`（细则
      `$KIT/references/firmware-emulation.md`）
    - 漏洞复现 / 抓包 / PoC / 报告：`$KIT/playbooks/vuln-reproduce.md`
    - 漏洞挖掘（攻击面与功能点逐个排查、默认 4 个 worker）：`$KIT/playbooks/vuln-hunt.md`
+   - 扩展/批量：`$KIT/WORKFLOW.md` §8–§9（局部）
+
+## 输出与知识节流（不降低门禁/证据标准）
+
+- 噪声大的脚本（preflight / delivery-check / clean-delivery / export-image / slim-audit /
+  firmware-verify / repro-verify / verify-image / capture-pcap / analyze-image / run-app / hunt-check /
+  hunt-plan-check / nvd-search 非 JSON 模式等）统一用
+  `bash "$KIT/scripts/brief-run.sh" -- <原命令及参数>` 执行：信号层给 rc、末行哨兵、错误/警告摘录、
+  detail 路径 + sha256；完整输出在交付目录之外的私有日志（0700/0600）。
+- **退出码权威**；失败先看错误摘录，仍不足再按需 `sed`/`grep`/`tail` 读 detail 局部；成功不主动读
+  detail（需要具体证据字段时除外）。不要用 LLM 摘要替代原始哨兵/退出码作为完成依据；不要把
+  detail 日志放进交付目录或 `VUL_BRIEF_LOG_DIR` 指向项目根。
+- 不要用 `brief-run.sh` 包装 `--json` 或其他需要机器解析的输出（直接跑原命令）。
+- 大文件（pcap/tar/MANIFEST/长报告/日志）只读局部或元数据，不整篇 `cat`/`Read`；子 agent 只给
+  任务 + `AGENT-CARD.md`/相关 playbook 路径 + 输入路径，不复制大段日志。
+- `AGENT-CARD.md` 是执行索引与红线摘要；与 `WORKFLOW.md` 冲突时以 `WORKFLOW.md` 为准。
 
 ## 不可协商的红线（展开见 WORKFLOW.md）
 
@@ -52,17 +72,24 @@ model: inherit
   不含 `forbidden_literals`（默认 = `image_prefix`）字面量。
 - 每条漏洞三件套（poc + report；PASS 还必须有 pcap）；`MANIFEST.json` 是交付契约，
   必须与文件、`evidence/SHA256SUMS`、pcap 实际 sha256/帧数/nonce 三方一致。
-- 多镜像/固件镜像：`role=repro|firmware` 各最多一个；多镜像、固件或声明 tar 项目的每条 CVE 必须登记
-  `verified_on=<镜像 digest>`；不得把旧 repro 上的 PASS 冒充在新 firmware 镜像上验证过。
+- 多镜像/固件镜像：`role=repro|firmware` 各最多一个；每条 CVE 必须登记
+  `verified_on=<镜像 digest>` 并指向实际验证过的镜像；不得把旧 repro 上的 PASS 冒充在新 firmware 镜像上验证过。
+- 瘦身审计（所有镜像必填）：`slimming.profile` repro 用 `repro-rebuild`（允许重建瘦身），firmware 用
+  `firmware-lossless`（**不得裁剪/修改原厂 rootfs**，必须 `rootfs_unchanged:true` 且 `firmware.rootfs_sha256`
+  不变）；必须登记 `before_bytes`/`after_bytes`（after<=before；相等需 `no_shrink_reason`）、`methods`、
+  `verified_digest`=镜像 digest，并由 `slim-audit.sh` 在重新验证之后写入。任何重建/瘦身后必须重新跑
+  `verify-image`/`repro-verify`/`firmware-verify`，旧验证不得挂新 digest。
 - 完整固件镜像（`role=firmware`）：必须登记 `fidelity`（`rootfs-userspace|system-emulated`）、
   `firmware` 来源/原厂 sha256/rootfs sha256/提取工具/改动集/版本回退（`requested_version` 不一致时
   必须 `fallback:true`+`fallback_reason`，不得静默换版本）、`emulation`（mode/arch/limitations，
   `rootfs-userspace` 的 limitations 非空）、`checks`、`verification`（由
   `firmware-verify.sh --project . --update-manifest` 实测回写，镜像实际 ID 必须等于 digest）、
-  `tar_sha256`/`tar_bytes` 与项目根顶层 tar 匹配；项目根必须有 `FIRMWARE.md`（无占位符）。
-  **完整固件镜像禁止套用瘦身裁包**；qemu-user/chroot 不是整机仿真，不得宣称完整系统仿真。
-- tar 是最终交付物之一：`export-image.sh <image> "$PWD" <包名> --manifest "$PWD" --role <role> --no-sidecar`
-  原子导出并回写清单；不要保留 `.tar.sha256`。纯固件镜像项目允许 `cves: []`，仍须过固件门禁。
+  `tar_sha256`/`tar_bytes`、`slimming`；项目根必须有 `FIRMWARE.md`（无占位符）。
+- tar 外部目录交付：**tar 不能放交付目录内**，必须放在交付目录之外（自定义 `--out-dir DIR`，默认 sibling
+  `<项目>_artifacts`）；`export-image.sh <image> --out-dir DIR --name <包名> --manifest "$PWD" --role <role>
+  --no-sidecar` 原子导出并回写 digest/`tar_sha256`/`tar_bytes`；交付目录内不得有 `*.tar`/`.tar.sha256`。
+  门禁和 `clean-delivery.sh` 用 `--tar-dir DIR`（或 `VUL_TAR_DIR`/默认 sibling）按 sha256+字节数匹配外部 tar；
+  纯固件镜像项目允许 `cves: []`，仍须过固件门禁。
 - 固件包/解包结果/脚本是不可信输入：解包到项目内并拒绝逃逸链接，不在宿主执行固件脚本，不申请
   `--privileged`/`--cap-add`/`--device`/`--network host`，不在宿主注册 binfmt；默认 `-P` 会发布到
   宿主所有接口，交付 README 必须警告默认口令弱、严禁暴露公网/不可信网络。
@@ -71,9 +98,10 @@ model: inherit
   （模板 `poc-template.py` 的 HTTP 请求会自动带 `X-Repro-Nonce` 头）。
 - 结论只有 PASS / FAIL / UNVERIFIED，以 `repro-verify.sh` 为准；HTTP 200 ≠ 成功，
   打印凭据 ≠ 认证绕过；必须有对照组；没测的部分如实写进报告边界。
-- 交付前门禁以 `"$KIT/scripts/clean-delivery.sh" <项目根>`（先归档到兄弟 `<项目>_build/`，不删除；
-  隐藏项也要移出）结束时的自动门禁为准，末行必须 `CLEAN_DELIVERY: PASS`（`delivery-check.sh` 也可
-  单独跑；clean 通过后无需重复）。非 0 不许宣称完成。门禁只做结构检查，汇报时把动态验证结论分开说明。
+- 交付前门禁以 `"$KIT/scripts/clean-delivery.sh" <项目根> [--tar-dir <外部tar目录>]`（先归档到兄弟
+  `<项目>_build/`，不删除；隐藏项与误放交付目录的 `*.tar` 也移出，外部 tar 目录不动）结束时的自动门禁
+  为准，末行必须 `CLEAN_DELIVERY: PASS`（`delivery-check.sh [project] [--tar-dir DIR]` 也可单独跑；clean
+  通过后无需重复）。非 0 不许宣称完成。门禁只做结构检查，汇报时把动态验证结论分开说明。
 - 安全：不改用户网络（代理/路由/iptables）；禁止 `--network host`；实验容器命名并在结束后
   `docker rm -f`；`run-app.sh --mount` 的宿主路径必须在当前工作目录内（脚本强制校验并拒绝
   docker.sock/系统路径/符号链接逃逸）；抓包状态在 `~/.cache/vuln-repro-capture/` 不在 `/tmp`；
@@ -139,9 +167,10 @@ model: inherit
 
 用简洁的中文结构化汇报：
 
-1. 环境：镜像 role/名 + digest、tar 路径 + sha256 + 字节数（如有）、验证实测（端口 / HTTP 码 / 标题 /
-   TCP）；固件镜像另报实际固件版本（是否 fallback）、fidelity/emulation.limitations、`FIRMWARE.md`、
-   `FIRMWARE_VERIFY` 末行与已登记的 checks/restart 结果
+1. 环境：镜像 role/名 + digest、瘦身 profile + before/after 字节数、外部 tar 路径 + sha256 + 字节数
+   （及其外部目录是否自定义）、验证实测（端口 / HTTP 码 / 标题 / TCP）；固件镜像另报实际固件版本
+   （是否 fallback）、fidelity/emulation.limitations、`FIRMWARE.md`、`FIRMWARE_VERIFY` 末行与已登记
+   checks/restart 结果、`SLIM_AUDIT` 末行
 2. 每条漏洞：`ID | verdict | verified_on 镜像 digest | 一句话证据 | poc/pcap/report 路径`
 3. 扩展（如有）：关键词与来源、通道（含 NVD/CVE.org 及回退）/是否降级、候选数/已选数、逐条复现结果、候选文档路径；
    跳过或失败时写明原因（`expand.enabled=false` / 环境不可用 / 无结果 / 检索失败）

@@ -1,7 +1,9 @@
 # Playbook：漏洞挖掘（攻击面 / 功能点逐个排查）
 
-先读 `$KIT/WORKFLOW.md`（契约，特别是 §10 hunt），并执行
+先读 `$KIT/AGENT-CARD.md`，再按需读 `$KIT/WORKFLOW.md` §10 hunt；并执行
 `bash "$KIT/scripts/config.sh" show`。本文件只讲操作顺序。
+> Agent 运行时噪声脚本命令统一用 `bash "$KIT/scripts/brief-run.sh" -- <原命令>` 执行；退出码权威、
+> 末行哨兵保留、失败再看 detail（协议见 `references/agent-protocol.md`）。
 `$KIT` = `${CLAUDE_PLUGIN_ROOT}/kit`。本流程是授权测试：只在用户明确给定的目标与范围内操作。
 
 ## 0. 入口、配置与授权

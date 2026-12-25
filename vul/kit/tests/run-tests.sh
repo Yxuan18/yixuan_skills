@@ -177,9 +177,23 @@ if packets >= 0:
         f.write(f"{h}  {up}.pcap\n")
     entry.update({"pcap": pcap_rel, "pcap_sha256": h, "pcap_packets": packets})
 
+img_digest = "sha256:" + "a" * 64
+art_dir = d.rstrip("/") + "_artifacts"
+os.makedirs(art_dir, exist_ok=True)
+tar_raw = b"fixture-image-tar\x00" + b"x" * 128
+with open(os.path.join(art_dir, "fixture-image-1.0.tar"), "wb") as f:
+    f.write(tar_raw)
+entry["verified_on"] = img_digest
 m = {
     "schema": 1, "software": "fixture", "version": "1.0",
-    "image": {"tag": "fixture:1.0", "digest": "sha256:" + "a" * 64},
+    "image": {
+        "tag": "fixture:1.0", "digest": img_digest,
+        "tar_sha256": hashlib.sha256(tar_raw).hexdigest(), "tar_bytes": len(tar_raw),
+        "slimming": {
+            "profile": "repro-rebuild", "before_bytes": 2048, "after_bytes": 1024,
+            "methods": ["multi-stage-build"], "verified_digest": img_digest,
+        },
+    },
     "cves": [entry],
 }
 with open(os.path.join(d, "MANIFEST.json"), "w") as f:
@@ -191,11 +205,11 @@ CVE="CVE-2026-900001"
 LOW="cve-2026-900001"
 
 echo "== 1. 脚本 --help / bash -n / 用法约定 =="
-for s in preflight delivery-check repro-verify capture-pcap verify-image firmware-verify export-image run-app analyze-image clean-delivery status config nvd-search hunt-check hunt-plan-check; do
+for s in preflight delivery-check repro-verify capture-pcap verify-image firmware-verify export-image slim-audit run-app analyze-image clean-delivery status config nvd-search hunt-check hunt-plan-check brief-run; do
   run "$S/$s.sh" --help
   assert_rc "$s.sh --help 退出 0" 0
 done
-for s in preflight delivery-check repro-verify firmware-verify clean-delivery status config; do
+for s in preflight delivery-check repro-verify firmware-verify slim-audit clean-delivery status config brief-run; do
   OUT=$("$S/$s.sh" --help 2>&1)
   case "$OUT" in
     usage:*) PASS=$((PASS+1)); echo "  [ok]   $s.sh --help 输出 usage" ;;
@@ -1793,9 +1807,22 @@ with open(os.path.join(d, "README.md"), "w") as f:
     f.write("# batch fixture\n")
 with open(os.path.join(d, "evidence", "SHA256SUMS"), "w") as f:
     f.write("\n".join(sums) + "\n")
+img_digest = "sha256:" + "a" * 64
+art_dir = d.rstrip("/") + "_artifacts"
+os.makedirs(art_dir, exist_ok=True)
+tar_raw = b"batch-image-tar\x00" + b"y" * 128
+with open(os.path.join(art_dir, "batch-image-1.0.tar"), "wb") as f:
+    f.write(tar_raw)
 m = {
     "schema": 1, "software": "fixture", "version": "1.0",
-    "image": {"tag": "fixture:1.0", "digest": "sha256:" + "a" * 64},
+    "image": {
+        "tag": "fixture:1.0", "digest": img_digest,
+        "tar_sha256": hashlib.sha256(tar_raw).hexdigest(), "tar_bytes": len(tar_raw),
+        "slimming": {
+            "profile": "repro-rebuild", "before_bytes": 2048, "after_bytes": 1024,
+            "methods": ["multi-stage-build"], "verified_digest": img_digest,
+        },
+    },
     "cves": entries,
 }
 with open(os.path.join(d, "MANIFEST.json"), "w") as f:
@@ -2652,8 +2679,10 @@ import hashlib, json, os, sys
 d = sys.argv[1]
 os.makedirs(d, exist_ok=True)
 tar_bytes = b"firmware-tar-binary\x00" + b"x" * 160
-tar_name = "topsec-app-1.0.tar"
-open(os.path.join(d, tar_name), "wb").write(tar_bytes)
+art_dir = d.rstrip("/") + "_artifacts"
+os.makedirs(art_dir, exist_ok=True)
+tar_name = "fixture-fw-1.0.tar"
+open(os.path.join(art_dir, tar_name), "wb").write(tar_bytes)
 tar_sha = hashlib.sha256(tar_bytes).hexdigest()
 fw_digest = "sha256:" + "b" * 64
 checks = [
@@ -2688,6 +2717,11 @@ img = {
         "checks_total": 2, "checks_passed": 2, "results": results, "restart_ok": True,
     },
     "tar_sha256": tar_sha, "tar_bytes": len(tar_bytes),
+    "slimming": {
+        "profile": "firmware-lossless", "before_bytes": 3072, "after_bytes": 2048,
+        "methods": ["lossless-rootfs-carrier-slim"], "verified_digest": fw_digest,
+        "rootfs_unchanged": True,
+    },
 }
 m = {"schema": 1, "software": "LN11", "version": "1.0.9.216616",
      "images": [img], "cves": []}
@@ -2700,7 +2734,8 @@ mutate_fw() { python3 - "$1" "$2" <<'PY'
 import json, sys
 p = sys.argv[1]; expr = sys.argv[2]
 m = json.load(open(p))
-exec(expr, {"m": m, "img": m["images"][0]})
+img = m["images"][0] if isinstance(m.get("images"), list) and m.get("images") else m.get("image")
+exec(expr, {"m": m, "img": img})
 json.dump(m, open(p, "w"), ensure_ascii=False, indent=2)
 PY
 }
@@ -2745,21 +2780,21 @@ gen_fw "$T/fw_norestart"; mutate_fw "$T/fw_norestart/MANIFEST.json" 'img["verifi
 run "$S/delivery-check.sh" "$T/fw_norestart"
 assert_rc "restart=true 缺 restart_ok → 1" 1
 
-gen_fw "$T/fw_notar"; rm "$T/fw_notar/topsec-app-1.0.tar"
+gen_fw "$T/fw_notar"; rm "$T/fw_notar_artifacts/fixture-fw-1.0.tar"
 run "$S/delivery-check.sh" "$T/fw_notar"
-assert_rc "固件声明的 tar 不存在 → 1" 1
+assert_rc "固件声明的外部 tar 不存在 → 1" 1
 
 gen_fw "$T/fw_extratar"; printf '\x00EXTRA' > "$T/fw_extratar/extra.tar"
 run "$S/delivery-check.sh" "$T/fw_extratar"
-assert_rc "顶层未登记 tar → 1" 1
+assert_rc "交付目录内出现 tar（即使外部 tar 正确）→ 1" 1
 
 gen_fw "$T/fw_tarsize"; mutate_fw "$T/fw_tarsize/MANIFEST.json" 'img["tar_bytes"] += 1'
 run "$S/delivery-check.sh" "$T/fw_tarsize"
 assert_rc "tar_bytes 与实际不符 → 1" 1
 
-gen_fw "$T/fw_tarmod"; printf 'Y' >> "$T/fw_tarmod/topsec-app-1.0.tar"
+gen_fw "$T/fw_tarmod"; printf 'Y' >> "$T/fw_tarmod_artifacts/fixture-fw-1.0.tar"
 run "$S/delivery-check.sh" "$T/fw_tarmod"
-assert_rc "tar 内容被改导致 sha 不符 → 1" 1
+assert_rc "外部 tar 内容被改导致 sha 不符 → 1" 1
 
 gen "$T/g_empty_cves" "$CVE"; python3 - "$T/g_empty_cves/MANIFEST.json" <<'PY'
 import json, sys
@@ -2777,7 +2812,9 @@ d = sys.argv[1]
 mp = os.path.join(d, "MANIFEST.json")
 m = json.load(open(mp))
 tar_bytes = b"multi-tar\x00" + b"z" * 64
-open(os.path.join(d, "fw.tar"), "wb").write(tar_bytes)
+art_dir = d + "_artifacts"
+os.makedirs(art_dir, exist_ok=True)
+open(os.path.join(art_dir, "fw.tar"), "wb").write(tar_bytes)
 fw_digest = "sha256:" + "f" * 64
 checks = [{"name": "web", "protocol": "http", "port": 80, "path": "/"}]
 fw_img = {
@@ -2794,9 +2831,16 @@ fw_img = {
                      "checks_passed": 1,
                      "results": [{"name": "web", "ok": True, "observed": "HTTP 200"}]},
     "tar_sha256": hashlib.sha256(tar_bytes).hexdigest(), "tar_bytes": len(tar_bytes),
+    "slimming": {
+        "profile": "firmware-lossless", "before_bytes": 3072, "after_bytes": 2048,
+        "methods": ["lossless-rootfs-carrier-slim"], "verified_digest": fw_digest,
+        "rootfs_unchanged": True,
+    },
 }
-repro_img = {"role": "repro", "tag": m["image"]["tag"], "digest": m["image"]["digest"]}
+repro_img = dict(m["image"])
+repro_img["role"] = "repro"
 m["images"] = [repro_img, fw_img]
+m["cves"][0].pop("verified_on", None)
 json.dump(m, open(mp, "w"), ensure_ascii=False, indent=2)
 open(os.path.join(d, "FIRMWARE.md"), "w").write("# FW\n\n来源/偏差已登记。\n")
 PY
@@ -2818,9 +2862,12 @@ import hashlib, json, os, sys
 d = sys.argv[1]; mp = os.path.join(d, "MANIFEST.json")
 m = json.load(open(mp))
 raw = b"repro-tar\x00" + b"q" * 64
-open(os.path.join(d, "repro.tar"), "wb").write(raw)
+art_dir = d + "_artifacts"
+os.makedirs(art_dir, exist_ok=True)
+open(os.path.join(art_dir, "repro-custom.tar"), "wb").write(raw)
 m["image"]["tar_sha256"] = hashlib.sha256(raw).hexdigest()
 m["image"]["tar_bytes"] = len(raw)
+m["cves"][0].pop("verified_on", None)
 json.dump(m, open(mp, "w"), ensure_ascii=False, indent=2)
 PY
 run "$S/delivery-check.sh" "$T/g_tar_repro"
@@ -2834,17 +2881,20 @@ PY
 run "$S/delivery-check.sh" "$T/g_tar_repro"
 assert_rc "repro 声明 tar + verified_on → 0" 0
 
-# clean-delivery 保留已登记 tar、归档 .tar.sha256 / 构建目录
+# clean-delivery：交付目录内 tar 归档移出，外部 tar 不受影响，门禁 PASS
 gen_fw "$T/fw_clean"
 mkdir -p "$T/fw_clean/docker"; echo 'FROM scratch' > "$T/fw_clean/docker/Dockerfile"
-printf 'deadbeef  topsec-app-1.0.tar\n' > "$T/fw_clean/topsec-app-1.0.tar.sha256"
+printf 'deadbeef  fixture-fw-1.0.tar\n' > "$T/fw_clean/fixture-fw-1.0.tar.sha256"
+printf 'stray-tar' > "$T/fw_clean/stray.tar"
 run "$S/clean-delivery.sh" "$T/fw_clean" --archive "$T/fw_clean_build"
-assert_rc "clean-delivery 保留固件 tar 后门禁 PASS → 0" 0
+assert_rc "clean-delivery 归档目录内 tar 后门禁 PASS → 0" 0
 assert_out "固件 clean 输出 PASS" "CLEAN_DELIVERY: PASS"
-assert_file "已登记 tar 保留在交付根" "$T/fw_clean/topsec-app-1.0.tar"
-assert_no_file ".tar.sha256 被归档移出" "$T/fw_clean/topsec-app-1.0.tar.sha256"
+assert_file "外部 tar 保持在外部目录" "$T/fw_clean_artifacts/fixture-fw-1.0.tar"
+assert_no_file "交付根不保留 tar" "$T/fw_clean/stray.tar"
+assert_file "交付目录内 tar 被归档移出" "$T/fw_clean_build/stray.tar"
+assert_no_file ".tar.sha256 被归档移出" "$T/fw_clean/fixture-fw-1.0.tar.sha256"
 assert_no_file "docker/ 被归档移出" "$T/fw_clean/docker"
-assert_file "归档目录保留 .tar.sha256" "$T/fw_clean_build/topsec-app-1.0.tar.sha256"
+assert_file "归档目录保留 .tar.sha256" "$T/fw_clean_build/fixture-fw-1.0.tar.sha256"
 
 # preflight firmware profile 输出工具检查
 run "$S/preflight.sh" --profile firmware
@@ -2942,27 +2992,35 @@ run env PATH="$MOCKFW:$PATH" MOCKFW_STATE="$T/fwv_state" MOCK_FW_ID="sha256:$(pr
 assert_rc "firmware-verify 镜像 ID 与 MANIFEST digest 不一致 → 1" 1
 assert_out "firmware-verify 报 digest 不一致" "digest 不一致"
 
-# export-image --manifest 集成：原子 tar + 回写 digest/tar_sha256/tar_bytes + 无 sidecar
+# export-image：拒绝 tar 写入交付目录；--out-dir 自定义外部目录 + --manifest 回写
 gen "$T/exp_man" "$CVE"
+run env PATH="$MOCKE:$PATH" MOCK_LOADED="$T/loaded_bad" MOCK_PAYLOAD_DIR="$T/payloaddir" \
+  MOCK_ID1="$IDA" MOCK_ID2="$IDA" \
+  "$S/export-image.sh" topsec/app:1.0 --out-dir "$T/exp_man" expimg --manifest "$T/exp_man" --role repro --no-sidecar
+assert_rc "export-image 拒绝输出到交付目录内 → 2" 2
+assert_out "export-image 报输出目录非法" "不能位于交付目录内"
+assert_no_file "拒绝时不在交付目录留下 tar" "$T/exp_man/expimg.tar"
+
 run env PATH="$MOCKE:$PATH" MOCK_LOADED="$T/loaded_expman" MOCK_PAYLOAD_DIR="$T/payloaddir" \
   MOCK_ID1="$IDA" MOCK_ID2="$IDA" \
-  "$S/export-image.sh" topsec/app:1.0 "$T/exp_man" expimg --manifest "$T/exp_man" --role repro --no-sidecar
-assert_rc "export-image --manifest 回写清单 → 0" 0
+  "$S/export-image.sh" topsec/app:1.0 --out-dir "$T/exp_custom" expimg --manifest "$T/exp_man" --role repro --no-sidecar
+assert_rc "export-image --out-dir 外部目录回写清单 → 0" 0
 assert_out "export-image --manifest 输出 PASS" "EXPORT_IMAGE: PASS"
-assert_file "export-image 产出项目根顶层 tar" "$T/exp_man/expimg.tar"
-assert_no_file "export-image --no-sidecar 不写 .tar.sha256" "$T/exp_man/expimg.tar.sha256"
-if python3 - "$T/exp_man" "$IDA" <<'PY'
+assert_file "export-image 产出到自定义外部目录" "$T/exp_custom/expimg.tar"
+assert_no_file "交付目录不产生 tar" "$T/exp_man/expimg.tar"
+assert_no_file "export-image --no-sidecar 不写 .tar.sha256" "$T/exp_custom/expimg.tar.sha256"
+if python3 - "$T/exp_man" "$IDA" "$T/exp_custom/expimg.tar" <<'PY'
 import hashlib, json, os, sys
-d, ida = sys.argv[1], sys.argv[2]
+d, ida, tarp = sys.argv[1], sys.argv[2], sys.argv[3]
 m = json.load(open(os.path.join(d, "MANIFEST.json")))
 img = m["image"]
-raw = open(os.path.join(d, "expimg.tar"), "rb").read()
+raw = open(tarp, "rb").read()
 assert img["digest"] == ida
 assert img["tar_sha256"] == hashlib.sha256(raw).hexdigest()
 assert img["tar_bytes"] == len(raw)
 assert img["tag"] == "topsec/app:1.0"
 PY
-then PASS=$((PASS+1)); echo "  [ok]   export-image --manifest 回写 tag/digest/tar_sha256/tar_bytes"
+then PASS=$((PASS+1)); echo "  [ok]   export-image --manifest 回写 tag/digest/tar_sha256/tar_bytes（外部目录）"
 else FAIL=$((FAIL+1)); echo "  [FAIL] export-image --manifest 回写内容不对"; fi
 
 # register-image：导出后把 tar_sha256/tar_bytes/digest 原子写入 MANIFEST
@@ -2978,6 +3036,285 @@ assert img["tar_sha256"] == "a" * 64 and img["tag"] == "fixture:2.0"
 PY
 then PASS=$((PASS+1)); echo "  [ok]   register-image 更新 digest/tag/tar_sha256/tar_bytes"
 else FAIL=$((FAIL+1)); echo "  [FAIL] register-image 更新内容不对"; fi
+
+echo "== 19. 瘦身审计（slimming）与外部 tar 目录 =="
+# slimming 缺失/非法
+gen "$T/sl_missing" "$CVE"; mutate_fw "$T/sl_missing/MANIFEST.json" 'm["image"].pop("slimming", None)'
+run "$S/delivery-check.sh" "$T/sl_missing"
+assert_rc "镜像缺 slimming 审计 → 1" 1
+assert_out "报 slimming 缺失" "slimming 缺失"
+
+gen "$T/sl_profile" "$CVE"; mutate_fw "$T/sl_profile/MANIFEST.json" 'm["image"]["slimming"]["profile"]="firmware-lossless"'
+run "$S/delivery-check.sh" "$T/sl_profile"
+assert_rc "repro 使用错误 slimming.profile → 1" 1
+assert_out "报 slimming.profile 不匹配" "slimming.profile"
+
+gen "$T/sl_grow" "$CVE"; mutate_fw "$T/sl_grow/MANIFEST.json" 'm["image"]["slimming"]["after_bytes"]=m["image"]["slimming"]["before_bytes"]+1'
+run "$S/delivery-check.sh" "$T/sl_grow"
+assert_rc "slimming.after_bytes > before_bytes → 1" 1
+assert_out "报 after_bytes 不能大于 before_bytes" "不能大于 before_bytes"
+
+gen "$T/sl_equal" "$CVE"; mutate_fw "$T/sl_equal/MANIFEST.json" 'm["image"]["slimming"]["after_bytes"]=m["image"]["slimming"]["before_bytes"]'
+run "$S/delivery-check.sh" "$T/sl_equal"
+assert_rc "slimming 未缩小且无 no_shrink_reason → 1" 1
+assert_out "报需登记 no_shrink_reason" "no_shrink_reason"
+mutate_fw "$T/sl_equal/MANIFEST.json" 'm["image"]["slimming"]["no_shrink_reason"]="镜像已接近最小，继续裁剪会破坏功能"'
+run "$S/delivery-check.sh" "$T/sl_equal"
+assert_rc "slimming 未缩小但给出理由 → 0" 0
+
+gen "$T/sl_methods" "$CVE"; mutate_fw "$T/sl_methods/MANIFEST.json" 'm["image"]["slimming"]["methods"]=[]'
+run "$S/delivery-check.sh" "$T/sl_methods"
+assert_rc "slimming.methods 为空 → 1" 1
+assert_out "报 methods 必须非空" "slimming.methods"
+
+gen "$T/sl_vdig" "$CVE"; mutate_fw "$T/sl_vdig/MANIFEST.json" 'm["image"]["slimming"]["verified_digest"]="sha256:"+"e"*64'
+run "$S/delivery-check.sh" "$T/sl_vdig"
+assert_rc "slimming.verified_digest 与镜像 digest 不符 → 1" 1
+assert_out "报 verified_digest 必须等于镜像 digest" "verified_digest 必须等于该镜像 digest"
+
+gen_fw "$T/sl_fw_ru"; mutate_fw "$T/sl_fw_ru/MANIFEST.json" 'img["slimming"]["rootfs_unchanged"]=False'
+run "$S/delivery-check.sh" "$T/sl_fw_ru"
+assert_rc "firmware slimming 未声明 rootfs_unchanged=true → 1" 1
+assert_out "报 rootfs_unchanged 必须为 true" "rootfs_unchanged 在 firmware-lossless 下必须为 true"
+
+gen_fw "$T/sl_fw_profile"; mutate_fw "$T/sl_fw_profile/MANIFEST.json" 'img["slimming"]["profile"]="repro-rebuild"'
+run "$S/delivery-check.sh" "$T/sl_fw_profile"
+assert_rc "firmware 使用 repro-rebuild profile → 1" 1
+
+# slim-audit 写入（repro / firmware）+ 前置条件
+gen "$T/sa_repro" "$CVE"
+run python3 "$S/vulctl.py" slim-audit --project "$T/sa_repro" --before-bytes 4096 --after-bytes 2048 --methods "multi-stage,slim-base"
+assert_rc "slim-audit repro 登记 → 0" 0
+assert_out "slim-audit 输出哨兵" "SLIM_AUDIT: PASS profile=repro-rebuild"
+if python3 - "$T/sa_repro/MANIFEST.json" <<'PY'
+import json, sys
+m = json.load(open(sys.argv[1])); s = m["image"]["slimming"]
+assert s["profile"] == "repro-rebuild" and s["before_bytes"] == 4096 and s["after_bytes"] == 2048
+assert s["methods"] == ["multi-stage", "slim-base"] and s["verified_digest"] == m["image"]["digest"]
+PY
+then PASS=$((PASS+1)); echo "  [ok]   slim-audit 写回 repro slimming 内容"
+else FAIL=$((FAIL+1)); echo "  [FAIL] slim-audit repro 内容不对"; fi
+run "$S/delivery-check.sh" "$T/sa_repro"
+assert_rc "slim-audit 写回后门禁仍 PASS → 0" 0
+
+gen "$T/sa_repro_nover" "$CVE"
+python3 - "$T/sa_repro_nover/MANIFEST.json" <<'PY'
+import json, sys
+p = sys.argv[1]; m = json.load(open(p)); m["cves"][0].pop("verified_on", None)
+json.dump(m, open(p, "w"), ensure_ascii=False, indent=2)
+PY
+run python3 "$S/vulctl.py" slim-audit --project "$T/sa_repro_nover" --before-bytes 4096 --after-bytes 2048 --methods "x"
+assert_rc "slim-audit repro 无 verified_on 绑定 → 1" 1
+assert_out "slim-audit 报需先 repro-verify 绑定" "verified_on 绑定当前镜像 digest"
+
+gen_fw "$T/sa_fw"
+run python3 "$S/vulctl.py" slim-audit --project "$T/sa_fw" --before-bytes 4096 --after-bytes 2048 --methods "lossless-carrier-slim"
+assert_rc "slim-audit firmware 缺 --rootfs-unchanged → 2" 2
+run python3 "$S/vulctl.py" slim-audit --project "$T/sa_fw" --before-bytes 4096 --after-bytes 2048 --methods "lossless-carrier-slim" --rootfs-unchanged
+assert_rc "slim-audit firmware 显式 --rootfs-unchanged → 0" 0
+assert_out "slim-audit firmware 哨兵" "SLIM_AUDIT: PASS profile=firmware-lossless"
+if python3 - "$T/sa_fw/MANIFEST.json" <<'PY'
+import json, sys
+m = json.load(open(sys.argv[1])); s = m["images"][0]["slimming"]
+assert s["profile"] == "firmware-lossless" and s["rootfs_unchanged"] is True
+assert s["verified_digest"] == m["images"][0]["digest"]
+PY
+then PASS=$((PASS+1)); echo "  [ok]   slim-audit 写回 firmware slimming（rootfs_unchanged=true）"
+else FAIL=$((FAIL+1)); echo "  [FAIL] slim-audit firmware 内容不对"; fi
+run "$S/delivery-check.sh" "$T/sa_fw"
+assert_rc "slim-audit firmware 后门禁 PASS → 0" 0
+
+gen_fw "$T/sa_fw_nover"; mutate_fw "$T/sa_fw_nover/MANIFEST.json" 'img.pop("verification", None)'
+run python3 "$S/vulctl.py" slim-audit --project "$T/sa_fw_nover" --before-bytes 4096 --after-bytes 2048 --methods "lossless" --rootfs-unchanged
+assert_rc "slim-audit firmware 未先 firmware-verify → 1" 1
+assert_out "slim-audit 报需先 firmware-verify" "firmware-verify.sh --update-manifest"
+
+# 外部 tar 自定义目录：默认 sibling 找不到→失败；--tar-dir / VUL_TAR_DIR →通过
+gen "$T/tar_custom" "$CVE"
+mkdir -p "$T/custom_tars"
+mv "$T/tar_custom_artifacts/fixture-image-1.0.tar" "$T/custom_tars/"
+run "$S/delivery-check.sh" "$T/tar_custom"
+assert_rc "tar 在自定义目录但未传 --tar-dir（默认 sibling 缺失）→ 1" 1
+assert_out "报未在外部 tar 目录找到" "未在外部 tar 目录找到"
+run "$S/delivery-check.sh" "$T/tar_custom" --tar-dir "$T/custom_tars"
+assert_rc "delivery-check --tar-dir 自定义目录 → 0" 0
+assert_out "自定义 tar 门禁 PASS" "DELIVERY_CHECK: PASS"
+run env VUL_TAR_DIR="$T/custom_tars" "$S/delivery-check.sh" "$T/tar_custom"
+assert_rc "VUL_TAR_DIR 指定外部目录 → 0" 0
+run "$S/delivery-check.sh" "$T/tar_custom" --tar-dir "$T/tar_custom"
+assert_rc "--tar-dir 指向交付目录内 → 1" 1
+assert_out "报外部 tar 目录不能在交付目录内" "不能在交付目录内"
+
+# 外部目录中的额外旧 tar 不影响匹配；符号链接 tar 被拒
+gen "$T/tar_extra" "$CVE"; printf 'old-version' > "$T/tar_extra_artifacts/other-version.tar"
+run "$S/delivery-check.sh" "$T/tar_extra"
+assert_rc "外部目录含未匹配其它 tar → 0（按哈希匹配）" 0
+gen "$T/tar_symlink" "$CVE"; mkdir -p "$T/symstore"
+ln -s "$T/tar_symlink_artifacts/fixture-image-1.0.tar" "$T/symstore/link.tar"
+run "$S/delivery-check.sh" "$T/tar_symlink" --tar-dir "$T/symstore"
+assert_rc "外部 tar 是符号链接 → 1" 1
+assert_out "报外部 tar 不能是符号链接" "外部 tar 不能是符号链接"
+
+# clean-delivery 传递 --tar-dir，且不动外部目录
+gen_fw "$T/fw_clean_custom"
+mkdir -p "$T/fw_custom_store"; mv "$T/fw_clean_custom_artifacts/fixture-fw-1.0.tar" "$T/fw_custom_store/"
+echo build > "$T/fw_clean_custom/build.log"
+run "$S/clean-delivery.sh" "$T/fw_clean_custom" --archive "$T/fw_clean_custom_build" --tar-dir "$T/fw_custom_store"
+assert_rc "clean-delivery --tar-dir 自定义外部目录 → 0" 0
+assert_out "clean 自定义 tar 输出 PASS" "CLEAN_DELIVERY: PASS"
+assert_file "clean 不动自定义外部 tar" "$T/fw_custom_store/fixture-fw-1.0.tar"
+
+# export-image --manifest 未显式 --out-dir 时默认 sibling <交付目录>_artifacts
+gen "$T/exp_default" "$CVE"
+run env PATH="$MOCKE:$PATH" MOCK_LOADED="$T/loaded_expdef" MOCK_PAYLOAD_DIR="$T/payloaddir" \
+  MOCK_ID1="$IDA" MOCK_ID2="$IDA" \
+  "$S/export-image.sh" topsec/app:1.0 --name expimg --manifest "$T/exp_default" --role repro --no-sidecar
+assert_rc "export-image 默认外部 sibling 目录 → 0" 0
+assert_out "export 默认 sibling 输出 PASS" "EXPORT_IMAGE: PASS"
+assert_file "export 默认写入 <project>_artifacts" "$T/exp_default_artifacts/expimg.tar"
+assert_no_file "export 默认不在交付目录写 tar" "$T/exp_default/expimg.tar"
+
+echo "== 20. Agent 信号层 / 知识路由 =="
+gen "$T/brief_ok" "$CVE"
+DIRECT_FULL=$("$S/delivery-check.sh" "$T/brief_ok" 2>&1); DIRECT_RC=$?
+DIRECT_LAST=$(printf '%s\n' "$DIRECT_FULL" | awk 'NF { last=$0 } END { print last }')
+run "$S/brief-run.sh" -- "$S/delivery-check.sh" "$T/brief_ok"
+assert_rc "brief-run 成功退出码与原命令一致 → 0" "$DIRECT_RC"
+assert_out "brief-run 成功信号头 rc=0" "VUL_BRIEF: rc=0"
+assert_out "brief-run 保留成功哨兵" "DELIVERY_CHECK: PASS"
+assert_not_out "brief-run 成功信号层不喷完整章节" "== [1/9]"
+LAST=$(printf '%s\n' "$OUT" | awk 'NF { last=$0 } END { print last }')
+if [ "$LAST" = "$DIRECT_LAST" ]; then PASS=$((PASS+1)); echo "  [ok]   brief-run 末行哨兵与原命令完全一致"
+else FAIL=$((FAIL+1)); echo "  [FAIL] brief-run 末行哨兵不一致: [$LAST] vs [$DIRECT_LAST]"; fi
+DETAIL=$(printf '%s\n' "$OUT" | sed -n 's/^VUL_BRIEF:.* detail=//p' | head -n 1)
+assert_file "brief-run detail 日志存在" "$DETAIL"
+if [ -n "$DETAIL" ] && [ -f "$DETAIL" ]; then
+  DETAIL_HASH=$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$DETAIL" 2>/dev/null || true)
+  DETAIL_BYTES=$(wc -c < "$DETAIL" 2>/dev/null | tr -d '[:space:]')
+  assert_out "brief-run 信号层含 detail sha256" "sha256=$DETAIL_HASH"
+  assert_out "brief-run 信号层含 detail bytes" "bytes=$DETAIL_BYTES"
+  if grep -Fq "== [1/9]" "$DETAIL" && grep -Fq "DELIVERY_CHECK: PASS" "$DETAIL"; then
+    PASS=$((PASS+1)); echo "  [ok]   detail 含完整原始输出（章节+哨兵）"
+  else FAIL=$((FAIL+1)); echo "  [FAIL] detail 缺少完整原始输出"; fi
+  MODE_F=$(python3 -c 'import os,stat,sys; print(format(stat.S_IMODE(os.stat(sys.argv[1]).st_mode), "o"))' "$DETAIL" 2>/dev/null || true)
+  MODE_D=$(python3 -c 'import os,stat,sys; print(format(stat.S_IMODE(os.stat(sys.argv[1]).st_mode), "o"))' "$(dirname "$DETAIL")" 2>/dev/null || true)
+  if [ "$MODE_F" = "600" ] && [ "$MODE_D" = "700" ]; then PASS=$((PASS+1)); echo "  [ok]   brief-run 日志权限 600 / 目录 700"
+  else FAIL=$((FAIL+1)); echo "  [FAIL] brief-run 日志权限异常 file=$MODE_F dir=$MODE_D"; fi
+  case "$DETAIL" in
+    "$T"/brief_ok/*|"$T"/brief_ok) FAIL=$((FAIL+1)); echo "  [FAIL] brief-run 日志写进了交付目录: $DETAIL" ;;
+    *) PASS=$((PASS+1)); echo "  [ok]   brief-run 日志在交付目录之外" ;;
+  esac
+  rm -f "$DETAIL" 2>/dev/null || true
+fi
+if [ -z "$(find "$T/brief_ok" -name '*.log' -print -quit 2>/dev/null)" ]; then PASS=$((PASS+1)); echo "  [ok]   交付目录无 brief 日志残留"
+else FAIL=$((FAIL+1)); echo "  [FAIL] 交付目录出现 brief 日志"; fi
+
+# 失败路径：退出码/哨兵一致、错误行保留、完整输出仍在 detail
+gen "$T/brief_bad" "$CVE"
+rm -f "$T/brief_bad_artifacts/fixture-image-1.0.tar"
+DIRECT_FULL=$("$S/delivery-check.sh" "$T/brief_bad" 2>&1); DIRECT_RC=$?
+DIRECT_LAST=$(printf '%s\n' "$DIRECT_FULL" | awk 'NF { last=$0 } END { print last }')
+run "$S/brief-run.sh" -- "$S/delivery-check.sh" "$T/brief_bad"
+assert_rc "brief-run 失败退出码与原命令一致 → 1" "$DIRECT_RC"
+assert_out "brief-run 失败信号头 rc=1" "VUL_BRIEF: rc=1"
+assert_out "brief-run 保留失败哨兵" "DELIVERY_CHECK: FAIL"
+assert_out "brief-run 摘录失败原因" "未在外部 tar 目录找到"
+assert_not_out "brief-run 失败也收敛完整章节" "== [1/9]"
+LAST=$(printf '%s\n' "$OUT" | awk 'NF { last=$0 } END { print last }')
+if [ "$LAST" = "$DIRECT_LAST" ]; then PASS=$((PASS+1)); echo "  [ok]   brief-run 失败末行哨兵与原命令一致"
+else FAIL=$((FAIL+1)); echo "  [FAIL] brief-run 失败末行哨兵不一致: [$LAST] vs [$DIRECT_LAST]"; fi
+DETAIL=$(printf '%s\n' "$OUT" | sed -n 's/^VUL_BRIEF:.* detail=//p' | head -n 1)
+assert_file "brief-run 失败 detail 存在" "$DETAIL"
+if [ -n "$DETAIL" ] && [ -f "$DETAIL" ]; then
+  if grep -Fq "== [1/9]" "$DETAIL" && grep -Fq "未在外部 tar 目录找到" "$DETAIL" && grep -Fq "DELIVERY_CHECK: FAIL" "$DETAIL"; then
+    PASS=$((PASS+1)); echo "  [ok]   brief-run 失败 detail 含完整错误与章节"
+  else FAIL=$((FAIL+1)); echo "  [FAIL] brief-run 失败 detail 不完整"; fi
+  rm -f "$DETAIL" 2>/dev/null || true
+fi
+
+# 截断必须显式标注；detail 保留被截掉的行；末行哨兵仍最后
+run "$S/brief-run.sh" --max-lines 3 -- bash -c 'i=1; while [ "$i" -le 12 ]; do echo "✗ error line $i" >&2; i=$((i+1)); done; echo "DEMO: FAIL"; exit 3'
+assert_rc "brief-run 透传退出码 3" 3
+assert_out "brief-run 截断信号头 rc=3" "VUL_BRIEF: rc=3"
+assert_out "brief-run 截断有显式标注" "省略 9 行"
+assert_out "brief-run 截断后仍保留哨兵" "DEMO: FAIL"
+assert_not_out "brief-run 截断不打印第 12 行" "error line 12"
+LAST=$(printf '%s\n' "$OUT" | awk 'NF { last=$0 } END { print last }')
+if [ "$LAST" = "DEMO: FAIL" ]; then PASS=$((PASS+1)); echo "  [ok]   brief-run 截断场景哨兵仍为末行"
+else FAIL=$((FAIL+1)); echo "  [FAIL] brief-run 截断场景末行不是哨兵: [$LAST]"; fi
+DETAIL=$(printf '%s\n' "$OUT" | sed -n 's/^VUL_BRIEF:.* detail=//p' | head -n 1)
+if [ -n "$DETAIL" ] && [ -f "$DETAIL" ] && grep -Fq "error line 12" "$DETAIL"; then
+  PASS=$((PASS+1)); echo "  [ok]   brief-run 截断的完整行仍在 detail"
+else FAIL=$((FAIL+1)); echo "  [FAIL] brief-run detail 缺少被截断行"; fi
+rm -f "$DETAIL" 2>/dev/null || true
+
+# 退出码与哨兵矛盾：显式警告、以退出码为准、哨兵仍保留
+run "$S/brief-run.sh" -- bash -c 'echo "DEMO: PASS"; exit 7'
+assert_rc "brief-run 透传矛盾场景退出码 7" 7
+assert_out "brief-run 检出 rc/哨兵矛盾" "与末行哨兵不一致"
+assert_out "brief-run 矛盾场景保留原哨兵" "DEMO: PASS"
+DETAIL=$(printf '%s\n' "$OUT" | sed -n 's/^VUL_BRIEF:.* detail=//p' | head -n 1)
+rm -f "$DETAIL" 2>/dev/null || true
+
+# 无关键词可提炼时兜底保留尾部，且截断显式
+run "$S/brief-run.sh" --max-lines 4 -- bash -c 'for i in 1 2 3 4 5 6; do echo "plain-$i"; done; exit 1'
+assert_rc "brief-run 无关键词失败退出码 1" 1
+assert_out "brief-run 兜底保留末尾行" "plain-6"
+assert_out "brief-run 兜底截断标注" "省略前 2 行"
+assert_not_out "brief-run 兜底只展示尾部" "plain-2"
+DETAIL=$(printf '%s\n' "$OUT" | sed -n 's/^VUL_BRIEF:.* detail=//p' | head -n 1)
+rm -f "$DETAIL" 2>/dev/null || true
+
+# 日志不可写时 fail-open：原样透传输出、退出码不变
+run env VUL_BRIEF_LOG_DIR=/dev/null/vul-logs "$S/brief-run.sh" -- bash -c 'echo "raw-pass-through"; exit 4'
+assert_rc "brief-run fail-open 保留退出码 4" 4
+assert_out "brief-run fail-open 原样输出" "raw-pass-through"
+assert_out "brief-run fail-open 明确告警" "无法创建日志目录"
+
+# 单行超长错误必须截断展示，detail 保留完整原文
+run "$S/brief-run.sh" -- bash -c 'printf "error %02000d\n" 0; exit 1'
+assert_rc "brief-run 超长错误行退出码 1" 1
+assert_out "brief-run 超长行有截断标注" "行过长已截断"
+if [ "${#OUT}" -lt 1500 ]; then PASS=$((PASS+1)); echo "  [ok]   brief-run 超长行信号层保持紧凑（<1500 字符）"
+else FAIL=$((FAIL+1)); echo "  [FAIL] brief-run 超长行信号层未收敛（${#OUT} 字符）"; fi
+DETAIL=$(printf '%s\n' "$OUT" | sed -n 's/^VUL_BRIEF:.* detail=//p' | head -n 1)
+if [ -n "$DETAIL" ] && [ -f "$DETAIL" ] && [ "$(wc -c < "$DETAIL" | tr -d '[:space:]')" -gt 2000 ] && grep -Eq 'error 0{100}' "$DETAIL"; then
+  PASS=$((PASS+1)); echo "  [ok]   brief-run 超长行完整原文仍在 detail"
+else FAIL=$((FAIL+1)); echo "  [FAIL] brief-run 超长行 detail 不完整"; fi
+rm -f "$DETAIL" 2>/dev/null || true
+
+# 用法错误
+run "$S/brief-run.sh"
+assert_rc "brief-run 缺命令 → 2" 2
+run "$S/brief-run.sh" --max-lines 0 -- true
+assert_rc "brief-run --max-lines 0 → 2" 2
+
+# AGENT-CARD 路径完整性与红线覆盖
+CARD="$KIT_DIR/AGENT-CARD.md"
+assert_file "AGENT-CARD.md 存在" "$CARD"
+assert_file "references/agent-protocol.md 存在" "$KIT_DIR/references/agent-protocol.md"
+if python3 - "$CARD" "$KIT_DIR" <<'PY'
+import pathlib, re, sys
+card = pathlib.Path(sys.argv[1]).read_text()
+root = pathlib.Path(sys.argv[2])
+paths = sorted(set(re.findall(r'`((?:playbooks|references|scripts|templates)/[^`\s]+)`', card)))
+missing = [p for p in paths if not (root / p).exists()]
+if missing or not paths:
+    print("CARD_MISSING:", missing)
+    sys.exit(1)
+print(f"CARD_PATHS_OK {len(paths)}")
+PY
+then PASS=$((PASS+1)); echo "  [ok]   AGENT-CARD 引用的 playbook/reference/script/template 都存在"
+else FAIL=$((FAIL+1)); echo "  [FAIL] AGENT-CARD 引用了不存在的路径"; fi
+CARD_MISSING=""
+for needle in "唯一真源" "--network host" "--privileged" "forbidden_literals" "verified_on" "slimming" "rootfs_unchanged" "tar_sha256" "repro-verify.sh" "CLEAN_DELIVERY: PASS" "hunt_probe.py" "scope.json" "brief-run.sh" "退出码是权威"; do
+  grep -Fq -- "$needle" "$CARD" || CARD_MISSING="$CARD_MISSING [$needle]"
+done
+if [ -z "$CARD_MISSING" ]; then PASS=$((PASS+1)); echo "  [ok]   AGENT-CARD 覆盖关键红线词"
+else FAIL=$((FAIL+1)); echo "  [FAIL] AGENT-CARD 缺少红线词:$CARD_MISSING"; fi
+if grep -Fq "AGENT-CARD.md" "$PLUGIN_ROOT/agents/docker-image-builder.md" && grep -Fq "brief-run.sh" "$PLUGIN_ROOT/agents/docker-image-builder.md" && grep -Fq "brief-run.sh" "$PLUGIN_ROOT/commands/vul.md" && grep -Fq "AGENT-CARD.md" "$KIT_DIR/WORKFLOW.md"; then
+  PASS=$((PASS+1)); echo "  [ok]   agent/command/WORKFLOW 已接入 AGENT-CARD 与 brief-run 协议"
+else FAIL=$((FAIL+1)); echo "  [FAIL] 文档未接入 AGENT-CARD/brief-run 协议"; fi
 
 echo
 TOTAL=$((PASS + FAIL))

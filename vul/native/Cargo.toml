@@ -1,6 +1,6 @@
 [package]
 name = "vul-native"
-version = "1.5.0"
+version = "1.6.0"
 edition = "2021"
 license = "MIT"
 description = "Native hot-path engine for the vul Claude Code plugin"

@@ -1,14 +1,16 @@
 #!/bin/bash
-# usage: export-image.sh <image> [输出目录] [包名] [--manifest DIR] [--role repro|firmware] [--no-sidecar|--sidecar] [--help]
+# usage: export-image.sh <image> [输出目录] [包名] [--out-dir DIR] [--name NAME] [--manifest DIR] [--role repro|firmware] [--no-sidecar|--sidecar] [--help]
 #
 # 把镜像打包成 tar（原子发布）并做回环校验：保存到临时文件时流式计算 sha256 → docker load（tar 校验）
 # → 镜像 ID 一致 → rename 到最终 tar。失败不会覆盖旧 tar，也不会留下半成品。
 # 包名默认：<仓库路径>-<tag 去点>；显式包名只允许字母数字 ._-（防止路径穿越）。
-# 输出目录默认当前目录（$PWD）；交付用请传项目根，让 tar 与 MANIFEST 一起过门禁。
+# 输出目录：tar 必须放在交付目录之外。传 --out-dir DIR（或第 2 个位置参数）可放自定义目录；
+#          带 --manifest DIR 且未指定输出目录时默认 sibling <交付目录>_artifacts；拒绝写入交付目录内。
+# 位置参数：无 --out-dir 时 <image> [输出目录] [包名]；有 --out-dir 时 <image> [包名]；--name 显式指定包名。
 # 镜像名前缀约定由配置 image_prefix 控制（默认 topsec）；不符只警告。
 # --manifest DIR：导出成功后原子回写 MANIFEST.json 的镜像 digest/tar_sha256/tar_bytes
 #                （默认不写 .tar.sha256 伴生文件；校验和以 MANIFEST 为准；可用 --sidecar 强制写）。
-# --no-sidecar：不写 <tar>.sha256（交付目录只允许 tar，不允许 .tar.sha256 残留）。
+# --no-sidecar：不写 <tar>.sha256（外部目录可用 --sidecar 生成伴生文件）。
 #
 # 退出码：0 PASS；1 FAIL；2 用法错误；3 环境缺依赖
 # 哨兵：EXPORT_IMAGE: PASS|FAIL
@@ -20,10 +22,12 @@ IMAGE=""
 OUTDIR=""
 NAME=""
 MANIFEST_DIR=""
+OUTDIR_FLAG=""
+NAME_FLAG=""
 ROLE=""
 WRITE_SHA=1
 SIDECAR_EXPLICIT=0
-POS=0
+POSARGS=()
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -31,29 +35,49 @@ while [ $# -gt 0 ]; do
     --manifest)
       [ $# -ge 2 ] || { err "--manifest 需要一个目录参数"; exit "$EX_USAGE"; }
       MANIFEST_DIR="${2:-}"; shift 2 ;;
+    --out-dir)
+      [ $# -ge 2 ] || { err "--out-dir 需要一个目录参数"; exit "$EX_USAGE"; }
+      OUTDIR_FLAG="${2:-}"; shift 2 ;;
+    --name)
+      [ $# -ge 2 ] || { err "--name 需要一个包名参数"; exit "$EX_USAGE"; }
+      NAME_FLAG="${2:-}"; shift 2 ;;
     --role)
       [ $# -ge 2 ] || { err "--role 需要 repro 或 firmware"; exit "$EX_USAGE"; }
       ROLE="${2:-}"; shift 2 ;;
     --no-sidecar) WRITE_SHA=0; SIDECAR_EXPLICIT=1; shift ;;
     --sidecar) WRITE_SHA=1; SIDECAR_EXPLICIT=1; shift ;;
     -*) err "未知参数: $1"; exit "$EX_USAGE" ;;
-    *)
-      POS=$((POS + 1))
-      case "$POS" in
-        1) IMAGE="$1" ;;
-        2) OUTDIR="$1" ;;
-        3) NAME="$1" ;;
-        *) err "多余参数: $1"; exit "$EX_USAGE" ;;
-      esac
-      shift ;;
+    *) POSARGS+=("$1"); shift ;;
   esac
 done
 
-if [ -z "$IMAGE" ]; then
+if [ "${#POSARGS[@]}" -lt 1 ]; then
   usage_from_header "$0" >&2
   exit "$EX_USAGE"
 fi
-if [ -z "$OUTDIR" ]; then OUTDIR="$PWD"; fi
+IMAGE="${POSARGS[0]}"
+if [ -n "$OUTDIR_FLAG" ]; then
+  if [ "${#POSARGS[@]}" -gt 2 ]; then
+    err "多余参数: ${POSARGS[2]}（使用 --out-dir 时位置参数为 <image> [包名]）"
+    exit "$EX_USAGE"
+  fi
+  OUTDIR="$OUTDIR_FLAG"
+  NAME="${POSARGS[1]:-}"
+else
+  if [ "${#POSARGS[@]}" -gt 3 ]; then
+    err "多余参数: ${POSARGS[3]}"
+    exit "$EX_USAGE"
+  fi
+  OUTDIR="${POSARGS[1]:-}"
+  NAME="${POSARGS[2]:-}"
+fi
+if [ -n "$NAME_FLAG" ]; then
+  if [ -n "$NAME" ]; then
+    err "包名同时由位置参数和 --name 指定；只保留一个"
+    exit "$EX_USAGE"
+  fi
+  NAME="$NAME_FLAG"
+fi
 if [ -n "$ROLE" ]; then
   case "$ROLE" in repro|firmware) ;; *) err "--role 必须是 repro 或 firmware: $ROLE"; exit "$EX_USAGE" ;; esac
 fi
@@ -63,6 +87,22 @@ fi
 
 require_cmd docker sha256sum tee tar || exit "$EX_ENV"
 if [ -n "$MANIFEST_DIR" ]; then require_cmd python3 || exit "$EX_ENV"; fi
+if [ -n "$MANIFEST_DIR" ]; then
+  MANIFEST_DIR=$(python3 -c 'import os,sys; print(os.path.realpath(os.path.abspath(sys.argv[1])))' "$MANIFEST_DIR") || {
+    err "✗ 无法解析交付目录: $MANIFEST_DIR"; exit "$EX_ENV"; }
+  if [ -z "$OUTDIR" ]; then
+    OUTDIR="${MANIFEST_DIR}_artifacts"
+  else
+    OUTDIR=$(python3 -c 'import os,sys; print(os.path.realpath(os.path.abspath(sys.argv[1])))' "$OUTDIR") || {
+      err "✗ 无法解析输出目录: $OUTDIR"; exit "$EX_ENV"; }
+    case "$OUTDIR" in
+      "$MANIFEST_DIR"|"$MANIFEST_DIR"/*)
+        err "✗ tar 输出目录不能位于交付目录内: ${OUTDIR}（请用 --out-dir 指定交付目录之外的目录）"
+        exit "$EX_USAGE" ;;
+    esac
+  fi
+fi
+if [ -z "$OUTDIR" ]; then OUTDIR="$PWD"; fi
 
 # One inspect call for existence + Id + RepoTags + Size.
 INSPECT_FMT='{{.Id}}|{{if .RepoTags}}{{index .RepoTags 0}}{{end}}|{{.Size}}'

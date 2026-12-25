@@ -82,11 +82,16 @@ vs guest kernel 整机模拟）。qemu-user/chroot 不能声称「完整固件�
 
 ## 6. 构建、导出与可复现性
 
-- **不要瘦身完整固件镜像**：`references/slimming.md` 的删文档/裁包/多阶段裁剪会破坏原厂 rootfs
-  完整性；体积大是拟真镜像的预期成本。分析大小可以，但不能以门禁/真实性换体积。
+- **固件只允许 `firmware-lossless` 瘦身**：不得删除/裁剪原厂 rootfs 内的文件/包/文档/locale/库，
+  必须保持 `firmware.rootfs_sha256` 不变并在 MANIFEST `slimming` 登记 `profile: firmware-lossless`、
+  `rootfs_unchanged: true`（由 `slim-audit.sh --role firmware --rootfs-unchanged` 写入）。可做的是
+  瘦承载层：最小底座/scratch、只带 qemu 与 rootfs、清构建缓存/解包残留；详见 `references/slimming.md`。
+  任何瘦身后的镜像必须重新 `firmware-verify.sh`；若确实修改 rootfs，视为新固件变体并改
+  `modifications`/`FIRMWARE.md` 重新验收，不得声称 lossless。
 - 构建材料（Dockerfile、解包上下文、NVRAM 模板、qemu 包装脚本）放项目内 `docker/`、`fw/`、`work/`，
   交付前由 `clean-delivery.sh` 归档到兄弟目录，不随交付保留。
 - 可复现建议：固定基础镜像标签/摘要、记录 qemu 静态二进制版本与哈希、固定文件权限/属主、
-  对 rootfs 与固件记录哈希；tar 由 `export-image.sh` 原子导出并记录 `tar_sha256`/`tar_bytes` 到 MANIFEST。
-- 交付目录不从 tar 旁边保留 `.tar.sha256`（文本里可能含敏感字面量且属非交付物）；校验和以
-  `MANIFEST.json` 的 `tar_sha256`/`tar_bytes` 为准。导出命令见 `playbooks/firmware-image.md` §5。
+  对 rootfs 与固件记录哈希；tar 由 `export-image.sh --out-dir <交付目录外>` 原子导出并记录
+  `tar_sha256`/`tar_bytes` 到 MANIFEST（默认 sibling `<项目>_artifacts`；交付目录内禁止 tar）。
+- 校验和以 `MANIFEST.json` 的 `tar_sha256`/`tar_bytes` 为准；门禁从外部 tar 目录匹配（`--tar-dir`/
+  `VUL_TAR_DIR`/默认 sibling），不要依赖交付目录内的 `.tar.sha256`。导出命令见 `playbooks/firmware-image.md` §5。

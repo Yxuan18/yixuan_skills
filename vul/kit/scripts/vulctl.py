@@ -18,6 +18,7 @@ Commands:
   batch --project DIR --spec FILE     isolated per-CVE verification + safe atomic merge
   firmware-verify ...                 firmware image checks + verification write-back
   register-image ...                  bind exported tar sha256/bytes + digest to MANIFEST
+  slim-audit ...                      record slimming audit block (role policy + verified digest)
 
 Exit codes: 0 PASS/OK; 1 FAIL; 2 USAGE; 3 ENV; 4 UNVERIFIED (repro only).
 """
@@ -138,11 +139,12 @@ def _scan_forbidden(root, lits):
 
 IMAGE_ROLES = ("repro", "firmware")
 FIDELITIES = ("service-repro", "rootfs-userspace", "system-emulated")
+SLIM_PROFILES = {"repro": "repro-rebuild", "firmware": "firmware-lossless"}
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 ISO_VERIFIED_RE = re.compile(r"^\d{4}-\d{2}-\d{2}([T ].*)?$")
 FIRMWARE_MD_PLACEHOLDERS = [
     "<原厂固件", "<固件版本", "<厂商", "<产品", "<仿真方式", "<已知偏差",
-    "<填写", "TODO",
+    "<瘦身", "<填写", "TODO",
 ]
 
 
@@ -229,6 +231,49 @@ def _validate_verification(e, label, errs, digest, raw_checks, check_names, fw):
         errs.append(f"{label}.verification.restart_ok 必须为 true（firmware.restart=true）")
 
 
+def _validate_slimming(e, label, errs, role, digest):
+    sl = e.get("slimming")
+    if not isinstance(sl, dict):
+        errs.append(f"{label}.slimming 缺失：镜像交付必须登记瘦身审计（profile/before_bytes/after_bytes/methods/verified_digest）")
+        return
+    expected = SLIM_PROFILES.get(role)
+    profile = sl.get("profile")
+    if expected is None:
+        return
+    if profile != expected:
+        errs.append(f"{label}.slimming.profile 对 role={role} 必须是 {expected}（实际 {profile!r}）")
+    before = sl.get("before_bytes")
+    after = sl.get("after_bytes")
+    before_ok = _is_int(before) and before > 0
+    after_ok = _is_int(after) and after > 0
+    if not before_ok:
+        errs.append(f"{label}.slimming.before_bytes 必须是正整数")
+    if not after_ok:
+        errs.append(f"{label}.slimming.after_bytes 必须是正整数")
+    if before_ok and after_ok:
+        if after > before:
+            errs.append(f"{label}.slimming.after_bytes ({after}) 不能大于 before_bytes ({before})")
+        elif after == before and not _nonempty_str(sl.get("no_shrink_reason")):
+            errs.append(f"{label}.slimming.after_bytes 未小于 before_bytes，必须登记 no_shrink_reason")
+    if "no_shrink_reason" in sl and not _nonempty_str(sl.get("no_shrink_reason")):
+        errs.append(f"{label}.slimming.no_shrink_reason 必须是非空字符串")
+    methods = sl.get("methods")
+    if (not isinstance(methods, list) or not methods
+            or any(not _nonempty_str(x) for x in methods)):
+        errs.append(f"{label}.slimming.methods 必须是非空字符串数组（至少一项瘦身手段）")
+    vd = sl.get("verified_digest")
+    if not isinstance(vd, str) or not re.match(r"^sha256:[0-9a-f]{64}$", vd):
+        errs.append(f"{label}.slimming.verified_digest 必须是 sha256:<64 位小写 hex>")
+    elif digest is not None and vd != digest:
+        errs.append(f"{label}.slimming.verified_digest 必须等于该镜像 digest（防止瘦身审计挂到未重验镜像）")
+    ru = sl.get("rootfs_unchanged")
+    if profile == "firmware-lossless":
+        if ru is not True:
+            errs.append(f"{label}.slimming.rootfs_unchanged 在 firmware-lossless 下必须为 true（不得裁剪固件 rootfs）")
+    elif "rootfs_unchanged" in sl and not isinstance(ru, bool):
+        errs.append(f"{label}.slimming.rootfs_unchanged 必须是布尔值")
+
+
 def _validate_image_object(e, label, errs, role_required, require_verification=True):
     """Validate one image object; return normalized info or None."""
     if not isinstance(e, dict):
@@ -253,17 +298,15 @@ def _validate_image_object(e, label, errs, role_required, require_verification=T
     fidelity = e.get("fidelity")
     tar_sha = e.get("tar_sha256")
     tar_bytes = e.get("tar_bytes")
-    has_tar_decl = ("tar_sha256" in e) or ("tar_bytes" in e)
     tar_info = None
-    if role == "firmware" or has_tar_decl:
-        sha_ok = isinstance(tar_sha, str) and bool(HEX64_RE.match(tar_sha))
-        bytes_ok = _is_int(tar_bytes) and tar_bytes > 0
-        if not sha_ok:
-            errs.append(f"{label}.tar_sha256 必须是 64 位小写 hex（firmware 镜像必填）")
-        if not bytes_ok:
-            errs.append(f"{label}.tar_bytes 必须是正整数（firmware 镜像必填）")
-        if sha_ok and bytes_ok:
-            tar_info = (tar_sha, tar_bytes)
+    sha_ok = isinstance(tar_sha, str) and bool(HEX64_RE.match(tar_sha))
+    bytes_ok = _is_int(tar_bytes) and tar_bytes > 0
+    if not sha_ok:
+        errs.append(f"{label}.tar_sha256 必须是 64 位小写 hex（镜像交付必填）")
+    if not bytes_ok:
+        errs.append(f"{label}.tar_bytes 必须是正整数（镜像交付必填）")
+    if sha_ok and bytes_ok:
+        tar_info = (tar_sha, tar_bytes)
     if role == "repro":
         if fidelity is not None and fidelity != "service-repro":
             errs.append(f"{label}.fidelity 对 repro 镜像只能省略或为 service-repro")
@@ -339,6 +382,7 @@ def _validate_image_object(e, label, errs, role_required, require_verification=T
                     check_names.append(info["name"])
         if require_verification:
             _validate_verification(e, label, errs, digest, raw_checks, check_names, fw)
+    _validate_slimming(e, label, errs, role, digest if digest_ok else None)
     return {
         "role": role,
         "tag": tag,
@@ -386,47 +430,59 @@ def _validate_images_spec(m, errs):
     return infos
 
 
-def _validate_tar_delivery(root_abs, infos, errs):
-    """Bind declared tar_sha256/tar_bytes to top-level *.tar files; reject unregistered tar."""
-    declared = []
-    for info in infos:
-        if info.get("tar_sha256") and info.get("tar_bytes"):
-            declared.append((info.get("role", "?"), info["tar_sha256"], info["tar_bytes"]))
-    tars = []
+def _validate_tar_delivery(root_abs, infos, tar_dir_abs, errs):
+    """Require delivery root to contain no *.tar; bind MANIFEST tar hashes to an external tar dir."""
     try:
         entries = sorted(os.listdir(root_abs))
     except OSError:
         entries = []
     for fn in entries:
-        p = os.path.join(root_abs, fn)
+        if fn.endswith(".tar"):
+            errs.append(f"交付目录内不得放 tar（移到交付目录外并用 --tar-dir 指定）: {fn}")
+    declared = []
+    for info in infos:
+        if info.get("tar_sha256") and info.get("tar_bytes"):
+            declared.append((info.get("role", "?"), info["tar_sha256"], info["tar_bytes"]))
+    if not declared:
+        return
+    root_real = os.path.realpath(root_abs)
+    td_real = os.path.realpath(tar_dir_abs)
+    if td_real == root_real or td_real.startswith(root_real + os.sep):
+        errs.append(f"外部 tar 目录不能在交付目录内: {tar_dir_abs}（tar 必须放在交付目录之外）")
+        return
+    if not os.path.isdir(tar_dir_abs):
+        errs.append(f"外部 tar 目录不存在或不是目录: {tar_dir_abs}（用 --tar-dir DIR 或 VUL_TAR_DIR 指定）")
+        return
+    computed = {}
+    try:
+        tnames = sorted(os.listdir(tar_dir_abs))
+    except OSError as e:
+        errs.append(f"无法读取外部 tar 目录 {tar_dir_abs}: {e}")
+        return
+    for fn in tnames:
         if not fn.endswith(".tar"):
             continue
+        p = os.path.join(tar_dir_abs, fn)
         if os.path.islink(p):
-            errs.append(f"顶层 tar 不能是符号链接: {fn}")
+            errs.append(f"外部 tar 不能是符号链接: {fn}")
             continue
         if not os.path.isfile(p):
             continue
-        tars.append(fn)
-    computed = {}
-    for fn in tars:
-        p = os.path.join(root_abs, fn)
         try:
             computed[fn] = (sha256_file(p), os.path.getsize(p))
         except OSError as e:
-            errs.append(f"无法读取顶层 tar {fn}: {e}")
+            errs.append(f"无法读取外部 tar {fn}: {e}")
     for role, sha, nbytes in declared:
         matches = [fn for fn, (h, b) in computed.items() if h == sha and b == nbytes]
         if not matches:
-            # Distinguish size mismatch for clearer diagnosis.
             same_sha = [fn for fn, (h, _) in computed.items() if h == sha]
             if same_sha:
                 errs.append(f"镜像 role={role} 声明的 tar_bytes={nbytes} 与实际 {same_sha[0]} 大小不一致")
             else:
-                errs.append(f"镜像 role={role} 声明的 tar 未在项目根找到（sha256={sha}, bytes={nbytes}）")
-    for fn, (h, b) in computed.items():
-        if not any(h == sha and b == nbytes for _, sha, nbytes in declared):
-            errs.append(f"顶层 tar {fn} 未在 MANIFEST 登记（tar_sha256 不匹配任何镜像）")
-
+                errs.append(
+                    f"镜像 role={role} 声明的 tar 未在外部 tar 目录找到"
+                    f"（sha256={sha}, bytes={nbytes}；目录 {tar_dir_abs}，可用 --tar-dir 指定）"
+                )
 
 def _validate_firmware_md(root_abs, infos, errs):
     if not any(i.get("is_firmware") for i in infos):
@@ -447,16 +503,21 @@ def _validate_firmware_md(root_abs, infos, errs):
 
 
 def gate_cmd(argv):
-    ap = argparse.ArgumentParser(prog="delivery-check.sh", add_help=True)
+    ap = argparse.ArgumentParser(prog="delivery-check.sh", add_help=True, usage="delivery-check.sh [project-root] [--tar-dir DIR] [--help]")
     ap.add_argument("root", nargs="?", default=".")
+    ap.add_argument("--tar-dir", dest="tar_dir", default="")
     args = ap.parse_args(argv)
     root = args.root
     if not os.path.isdir(root):
         err(f"✗ 目录不存在: {root}")
         return EX_USAGE
+    explicit_tar = args.tar_dir or os.environ.get("VUL_TAR_DIR", "")
+    tar_dir_abs = os.path.abspath(explicit_tar) if explicit_tar else ""
     os.chdir(root)
     root_abs = os.getcwd()
     root_base = os.path.basename(root_abs)
+    if not tar_dir_abs:
+        tar_dir_abs = root_abs.rstrip(os.sep) + "_artifacts"
     bad = 0
 
     # 1) forbidden literal scan
@@ -653,7 +714,7 @@ def gate_cmd(argv):
                 if not isinstance(vo, str) or vo not in digests:
                     errs.append(f"{cid}: verified_on 必须匹配某个镜像 digest（实际 {vo!r}）")
             elif need_bind:
-                errs.append(f"{cid}: 多镜像/固件镜像/声明 tar 的镜像项目必须登记 verified_on=<对应镜像 digest>")
+                errs.append(f"{cid}: 每条 CVE 必须登记 verified_on=<对应镜像 digest>")
             if v == "PASS":
                 va = c.get("verified_at")
                 if not isinstance(va, str) or not re.match(r"^\d{4}-\d{2}-\d{2}([T ].*)?$", va):
@@ -662,7 +723,7 @@ def gate_cmd(argv):
                 if not isinstance(nonce, str) or not re.match(r"^[A-Za-z0-9._-]{8,128}$", nonce):
                     errs.append(f"{cid}: PASS 必须登记 nonce（8-128 位 [A-Za-z0-9._-]，用于把 PCAP 绑定到本次运行）")
         _validate_firmware_md(root_abs, images_infos, errs)
-        _validate_tar_delivery(root_abs, images_infos, errs)
+        _validate_tar_delivery(root_abs, images_infos, tar_dir_abs, errs)
         for e in errs:
             err("✗ " + e)
         if errs:
@@ -902,7 +963,7 @@ def gate_cmd(argv):
         bad = 1
 
     # 9) cleanliness
-    print("== [9/9] 交付目录清洁（只保留 PCAP/POC/文档/清单/镜像 tar；无隐藏项 / .log / .pcap.sha256 / .tar.sha256）==")
+    print("== [9/9] 交付目录清洁（只保留 PCAP/POC/文档/清单；tar 在外部目录；无隐藏项 / .log / .pcap.sha256 / .tar.sha256）==")
     bad9 = 0
     for p in _walk_files(root_abs):
         relp = _rel(root_abs, p)
@@ -918,12 +979,14 @@ def gate_cmd(argv):
         p = os.path.join(root_abs, e)
         if os.path.isdir(p) and e in allowed_top_dirs:
             continue
-        if os.path.isfile(p) and (e.endswith(".md") or e.endswith(".tar") or e in ("SHA256SUMS", "MANIFEST.json")):
+        if os.path.isfile(p) and (e.endswith(".md") or e in ("SHA256SUMS", "MANIFEST.json")):
             continue
-        if e.startswith("."):
+        if e.endswith(".tar"):
+            err(f"✗ 交付目录内不得放 tar（移到交付目录外并用 --tar-dir 指定）: {e}")
+        elif e.startswith("."):
             err(f"✗ 隐藏项不得留在交付目录: {e} — 用 clean-delivery.sh 归档")
         else:
-            err(f"✗ 非交付物残留: {e} — 只保留 PCAP/POC/文档/清单/已登记的镜像 tar；用 clean-delivery.sh 归档")
+            err(f"✗ 非交付物残留: {e} — 只保留 PCAP/POC/文档/清单；用 clean-delivery.sh 归档")
         bad9 = 1
     ev = os.path.join(root_abs, "evidence")
     if os.path.isdir(ev):
@@ -1372,10 +1435,9 @@ def merge_manifest_entry(root, cve, verdict, detail="", poc="", pcap="",
                 entry["title"] = derived
         if discovered_from:
             entry["discovered_from"] = discovered_from
-        if not entry.get("verified_on"):
-            vd = _primary_image_digest(m)
-            if vd:
-                entry["verified_on"] = vd
+        vd = _primary_image_digest(m)
+        if vd:
+            entry["verified_on"] = vd
         if verdict == "PASS":
             entry["verified_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
             entry["nonce"] = nonce
@@ -2399,8 +2461,7 @@ def status_cmd(argv):
 def _clean_allowed(e):
     if e in ("poc", "evidence", "docs", "report", "reports", "analysis"):
         return True
-    return (e.endswith(".md") or e.endswith(".tar")
-            or e in ("SHA256SUMS", "MANIFEST.json"))
+    return e.endswith(".md") or e in ("SHA256SUMS", "MANIFEST.json")
 
 
 def clean_delivery_cmd(argv):
@@ -2411,12 +2472,16 @@ def clean_delivery_cmd(argv):
         return EX_OK
     root = ""
     archive = ""
+    tar_dir = ""
     dry = force = 0
     i = 0
     while i < len(argv):
         a = argv[i]
         if a == "--archive":
             archive = argv[i + 1] if i + 1 < len(argv) else ""
+            i += 2
+        elif a == "--tar-dir":
+            tar_dir = argv[i + 1] if i + 1 < len(argv) else ""
             i += 2
         elif a == "--dry-run":
             dry = 1; i += 1
@@ -2505,8 +2570,11 @@ def clean_delivery_cmd(argv):
         print("[clean] 没有需要移动的非交付物")
     print("[clean] 运行 delivery-check.sh ...")
     old_cwd = os.getcwd()
+    gate_args = [root_abs]
+    if tar_dir:
+        gate_args += ["--tar-dir", os.path.abspath(tar_dir)]
     try:
-        rc = gate_cmd([root_abs])
+        rc = gate_cmd(gate_args)
     finally:
         try:
             os.chdir(old_cwd)
@@ -3016,6 +3084,145 @@ def _image_candidates(m):
     return [], False
 
 
+def slim_audit_cmd(argv):
+    """Atomically record the slimming audit block for one image in MANIFEST.json."""
+    ap = argparse.ArgumentParser(prog="slim-audit.sh", add_help=True,
+                                 usage="slim-audit.sh --project DIR [--role repro|firmware] --before-bytes N [--after-bytes N] --methods 'm1,m2' [--no-shrink-reason TEXT] [--rootfs-unchanged] [--json] [--help]")
+    ap.add_argument("--project", required=True)
+    ap.add_argument("--role", default="")
+    ap.add_argument("--before-bytes", dest="before_bytes", type=int, required=True)
+    ap.add_argument("--after-bytes", dest="after_bytes", type=int, default=None)
+    ap.add_argument("--methods", required=True)
+    ap.add_argument("--no-shrink-reason", dest="no_shrink_reason", default="")
+    ap.add_argument("--rootfs-unchanged", action="store_true")
+    ap.add_argument("--json", action="store_true")
+    args = ap.parse_args(argv)
+    if args.before_bytes <= 0:
+        err("✗ --before-bytes 必须为正整数")
+        return EX_USAGE
+    methods = [x.strip() for x in args.methods.split(",") if x.strip()]
+    if not methods:
+        err("✗ --methods 必须是逗号分隔的非空手段列表")
+        return EX_USAGE
+    root = os.path.abspath(args.project)
+    mp = os.path.join(root, "MANIFEST.json")
+    if not os.path.isfile(mp):
+        err(f"✗ 缺少 {mp}（先写 MANIFEST.json，再登记瘦身审计）")
+        return EX_FAIL
+    fd = _lock_for(mp)
+    try:
+        try:
+            with open(mp, encoding="utf-8") as f:
+                m = json.load(f)
+        except Exception as e:
+            err(f"✗ MANIFEST.json 解析失败: {e}")
+            return EX_FAIL
+        if not isinstance(m, dict) or m.get("schema") != 1:
+            err("✗ MANIFEST.json 不是 schema=1 的对象")
+            return EX_FAIL
+        entries, is_array = _image_candidates(m)
+        role = args.role.strip()
+        if is_array:
+            if not role:
+                if len(entries) == 1:
+                    target = entries[0]
+                else:
+                    err("✗ 多镜像项目必须用 --role repro|firmware 指定镜像")
+                    return EX_USAGE
+            else:
+                if role not in IMAGE_ROLES:
+                    err(f"✗ --role 必须是 repro 或 firmware: {role!r}")
+                    return EX_USAGE
+                target = next((e for e in entries if e.get("role") == role), None)
+                if target is None:
+                    err(f"✗ MANIFEST images 中没有 role={role} 的镜像条目")
+                    return EX_FAIL
+            actual_role = target.get("role", "repro")
+        else:
+            target = m.get("image")
+            if not isinstance(target, dict):
+                err("✗ MANIFEST.json 缺少 image 对象")
+                return EX_FAIL
+            actual_role = target.get("role", "repro")
+            if role and role != actual_role:
+                err(f"✗ MANIFEST 单镜像 role={actual_role}，无法登记 role={role}；多镜像请使用 images 数组")
+                return EX_USAGE
+        if actual_role not in IMAGE_ROLES:
+            err(f"✗ 镜像 role 非法: {actual_role!r}")
+            return EX_FAIL
+        digest = target.get("digest")
+        if not isinstance(digest, str) or not re.match(r"^sha256:[0-9a-f]{64}$", digest):
+            err(f"✗ 镜像 digest 非法，无法登记瘦身审计: {digest!r}")
+            return EX_FAIL
+        after = args.after_bytes
+        if after is None:
+            cmd = ["docker", "image", "inspect", digest, "--format", "{{.Size}}"]
+            try:
+                r = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+            except (OSError, subprocess.SubprocessError) as e:
+                err(f"✗ 无法运行 docker image inspect 获取 after_bytes: {e}（可显式传 --after-bytes）")
+                return EX_ENV
+            if r.returncode != 0 or not r.stdout.strip().isdigit():
+                err(f"✗ docker image inspect 获取 after_bytes 失败（可显式传 --after-bytes）: {r.stderr.strip()[:200]}")
+                return EX_ENV
+            after = int(r.stdout.strip())
+        if after <= 0:
+            err("✗ --after-bytes 必须为正整数")
+            return EX_USAGE
+        if after > args.before_bytes:
+            err(f"✗ after_bytes ({after}) 不能大于 before_bytes ({args.before_bytes})")
+            return EX_USAGE
+        reason = args.no_shrink_reason.strip()
+        if after == args.before_bytes and not reason:
+            err("✗ after_bytes 未小于 before_bytes，必须用 --no-shrink-reason 说明原因")
+            return EX_USAGE
+        profile = SLIM_PROFILES[actual_role]
+        if actual_role == "firmware":
+            if not args.rootfs_unchanged:
+                err("✗ firmware-lossless 必须显式传 --rootfs-unchanged（确认 slim 未改动 firmware.rootfs_sha256）")
+                return EX_USAGE
+            ver = target.get("verification")
+            if not (isinstance(ver, dict) and ver.get("ok") is True
+                    and ver.get("image_digest") == digest):
+                err("✗ 固件镜像需先运行 firmware-verify.sh --update-manifest 并确保通过，再登记瘦身审计")
+                return EX_FAIL
+        else:
+            cves = m.get("cves")
+            if (not isinstance(cves, list)
+                    or not any(isinstance(c, dict) and c.get("verified_on") == digest for c in cves)):
+                err("✗ repro 镜像需先运行 repro-verify 并确保至少一条 CVE 的 verified_on 绑定当前镜像 digest")
+                return EX_FAIL
+        sl = {
+            "profile": profile,
+            "before_bytes": args.before_bytes,
+            "after_bytes": after,
+            "methods": methods,
+            "verified_digest": digest,
+        }
+        if actual_role == "firmware":
+            sl["rootfs_unchanged"] = True
+        elif args.rootfs_unchanged:
+            sl["rootfs_unchanged"] = True
+        if reason:
+            sl["no_shrink_reason"] = reason
+        target["slimming"] = sl
+        try:
+            _atomic_write(mp, json.dumps(m, ensure_ascii=False, indent=2) + "\n")
+        except OSError as e:
+            err(f"✗ 写入 MANIFEST.json 失败: {e}")
+            return EX_FAIL
+        if args.json:
+            print(json.dumps({
+                "ok": True, "role": actual_role, "digest": digest, "slimming": sl,
+            }, ensure_ascii=False, indent=2))
+        else:
+            print(f"  slimming: profile={profile} before={args.before_bytes} after={after} saved={args.before_bytes - after}")
+            print(f"SLIM_AUDIT: PASS profile={profile} before_bytes={args.before_bytes} after_bytes={after} digest={digest}")
+        return EX_OK
+    finally:
+        _unlock(fd)
+
+
 def register_image_cmd(argv):
     """Atomically bind an exported tar (sha256/bytes) to a manifest image entry."""
     ap = argparse.ArgumentParser(prog="vulctl.py register-image")
@@ -3397,7 +3604,7 @@ def main(argv=None):
     if not argv:
         err("usage: vulctl.py <gate|preflight|merge-entry|merge-evidence|"
             "evidence-archive|capture-stop|status|clean-delivery|batch|repro-verify|"
-            "firmware-verify|register-image>")
+            "firmware-verify|register-image|slim-audit>")
         return EX_USAGE
     cmd, rest = argv[0], argv[1:]
     if cmd in ("-h", "--help"):
@@ -3427,6 +3634,8 @@ def main(argv=None):
         return firmware_verify_cmd(rest)
     if cmd == "register-image":
         return register_image_cmd(rest)
+    if cmd == "slim-audit":
+        return slim_audit_cmd(rest)
     err(f"unknown command: {cmd}")
     return EX_USAGE
 

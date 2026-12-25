@@ -9,7 +9,7 @@
 | 1 | **文件按 ID 命名**：POC、PCAP、报告，每条漏洞一套，文件名都含 ID | 文件名是身份证，能和漏洞库 1:1 对账 |
 | 2 | **目录名不带 ID**：工作目录 `<软件>_<版本>`（`_` 分隔），内部按职能 `poc/` `evidence/` `docs/` | 目录是槽位，换漏洞、换项目结构不变 |
 | 3 | **交付件（POC/文档/清单）不含 `forbidden_literals` 字面量**（不分大小写；默认 = 配置的 `image_prefix`，出厂为 `topsec`） | 内部镜像命名空间不该出现在对外交付件里 |
-| 4 | **交付目录只保留 PCAP、POC、文档、清单、已登记镜像 tar**：不留 `.log`、`.pcap.sha256`、`.tar.sha256`、构建环境/脚本/中间材料、隐藏项 | 交付目录不是工作区，别人拿到就能复核 |
+| 4 | **交付目录只保留 PCAP、POC、文档、清单；镜像 tar 放交付目录之外的外部目录**：交付目录内不留任何 `*.tar`、`.log`、`.pcap.sha256`、`.tar.sha256`、构建环境/脚本/中间材料、隐藏项 | 交付目录不是工作区；tar 体积大且含镜像前缀命名，单独存放并由 MANIFEST 哈希绑定 |
 
 规则 1+2 合起来：**目录管「是什么」，文件名管「哪一个」**。
 
@@ -56,15 +56,23 @@
 
 - 顶层：`schema`=1、`software`/`version` 非空、`image`（或 `images[]`）的 `digest` 为
   `sha256:<64 位小写 hex>`；镜像 `role` 为 `repro`（省略默认）或 `firmware`，各最多一个。多镜像时
-  `image`（若保留）必须与 `images[]` 某项一致；每条 CVE 在多镜像/固件/声明 tar 项目必须写
-  `verified_on: "<镜像 digest>"` 绑定实际验证镜像。
+  `image`（若保留）必须与 `images[]` 某项一致；每条 CVE 必须写 `verified_on: "<镜像 digest>"` 绑定实际
+  验证镜像（单镜像由 `repro-verify --update-manifest` 刷新；多镜像必须明确指向实际验证的镜像）。
+- **所有镜像必须登记 `slimming` 瘦身审计**：`profile`（repro→`repro-rebuild` / firmware→
+  `firmware-lossless`）、`before_bytes`/`after_bytes`（正整数且 after<=before；相等时必须有
+  `no_shrink_reason`）、`methods`（非空字符串数组）、`verified_digest`（== 镜像 digest）；
+  `firmware-lossless` 必须有 `rootfs_unchanged: true`。由 `slim-audit.sh` 在最终验证后写入；
+  细节见 `references/slimming.md`。
 - `role=firmware` 条目：`fidelity`（`rootfs-userspace|system-emulated`）、`firmware`（溯源/版本回退/
   改动集）、`emulation`（mode/arch/limitations）、`checks`（HTTP/TCP 探测）、`verification`
-  （`firmware-verify.sh` 回写）、`tar_sha256`/`tar_bytes`；项目根必须有 `FIRMWARE.md`。只有这类镜像
-  项目允许 `cves: []`（纯镜像交付）。完整字段见 `WORKFLOW.md` §1。
-- tar：导出的镜像 tar 放项目根顶层并在 MANIFEST 登记 `tar_sha256`（64 hex）/`tar_bytes`；门禁逐个
-  核验文件 sha256/大小并拒绝未登记顶层 tar。不要把 tar 文件名塞进 MANIFEST/README（会泄漏前缀），
-  不要保留 `.tar.sha256`。
+  （`firmware-verify.sh` 回写）、`tar_sha256`/`tar_bytes`、`slimming`（profile=`firmware-lossless`、
+  `rootfs_unchanged: true`）；项目根必须有 `FIRMWARE.md`。只有这类镜像项目允许 `cves: []`（纯镜像
+  交付）。完整字段见 `WORKFLOW.md` §1。
+- tar：**所有镜像**在 MANIFEST 登记 `tar_sha256`（64 hex）/`tar_bytes`；tar 文件必须放在**交付目录之外**
+  的外部目录（默认 sibling `<项目>_artifacts`，`export-image.sh --manifest` 自动使用；自定义用
+  `--out-dir DIR` / `--tar-dir DIR` / `VUL_TAR_DIR`）。门禁按 sha256+字节数在外部 tar 目录匹配非符号链接
+  `*.tar`，允许外部目录存在其它旧 tar；交付目录内出现任何 `*.tar` 即失败。不要把 tar 文件名塞进
+  MANIFEST/README（会泄漏前缀）；校验和以 MANIFEST 为准，交付目录不要保留 `.tar.sha256`。
 - 每条 CVE：`id` / `title`（非空）/ `verdict`（PASS|FAIL|UNVERIFIED）/ `evidence`（非空）/ `poc` / `report`；
   `PASS` 还必须有 `pcap`、`pcap_sha256`、`pcap_packets`（>=1 整数）、`nonce`（8-128 位 `[A-Za-z0-9._-]`，
   且 PCAP 原始字节中能找到它）。扩展发现的条目可带可选 `discovered_from: "<种子 CVE>"`，门禁忽略额外字段。
@@ -89,22 +97,24 @@
 ## 归档与清理（先归档、后移动、不删除）
 
 ```bash
-scripts/clean-delivery.sh <项目根> [--archive <目录>] [--dry-run] [--force]
+scripts/clean-delivery.sh <项目根> [--archive <目录>] [--tar-dir <外部tar目录>] [--dry-run] [--force]
 ```
 
 - 默认归档目录：兄弟目录 `<项目名>_build/`。
 - 允许保留在项目根：`poc/`、`evidence/`、`docs/`、`report/`、`reports/`、`analysis/`、
-  顶层 `*.md`（含 `FIRMWARE.md`）、已登记顶层 `*.tar`、`SHA256SUMS`、`MANIFEST.json`。
-- 其余顶层条目（包括隐藏项 `.git`/`.env`/`.DS_Store` 等）整体 `mv` 进归档目录（所以可从归档找回）。
+  顶层 `*.md`（含 `FIRMWARE.md`）、`SHA256SUMS`、`MANIFEST.json`。**不允许任何 `*.tar` 留在交付目录**。
+- 其余顶层条目（包括隐藏项 `.git`/`.env`/`.DS_Store`、误放入的 `*.tar` 等）整体 `mv` 进归档目录（所以可从归档找回）；
+  外部 tar 目录从不被清理、移动或删除。
 - 同名归档已存在时报错；`--force` 先把旧归档改名为 `<name>.old.<ts>` 再移入。
-- 脚本结束时在进程内自动跑 9 项结构门禁（等价 `delivery-check.sh`），退出码与门禁一致并输出
-  `CLEAN_DELIVERY: PASS|FAIL`；clean 通过后无需重复跑 `delivery-check.sh`。
+- 脚本结束时在进程内自动跑 9 项结构门禁（等价 `delivery-check.sh`，`--tar-dir` 原样传入），退出码与门禁
+  一致并输出 `CLEAN_DELIVERY: PASS|FAIL`；clean 通过后无需重复跑 `delivery-check.sh`。
 
 **必须移出的**：
 - 所有 `.log` 文件（串口/内核 trace 等非 pcap 证据把原文引用进报告正文，不留附件）；
 - 所有 `.pcap.sha256` 单文件（校验统一进 `SHA256SUMS`）；
 - 构建环境与中间材料：`docker/`、`fw/`、`dist/`、`work/`、`runs/`、`tools/`、`scripts/`、
-  `run*.sh`、未登记 `*.tar`、`*.tar.sha256`、`*.whl`、`*.zip`、`*.bin`、反汇编产物等；
+  `run*.sh`、任何交付目录内的 `*.tar`（应移到外部目录并用 `--tar-dir` 校验）、`*.tar.sha256`、`*.whl`、
+  `*.zip`、`*.bin`、反汇编产物等；
 - `evidence/` 下非交付物（只留 `.pcap` / `.md` / `SHA256SUMS` / `MAP.tsv`），
   `poc/` 下只留 `.py` / `.md` / `SHA256SUMS`，`docs|report|reports|analysis` 下只留 `.md`。
 
@@ -122,8 +132,9 @@ docker run -itdP "$IMG"
 ```
 
 - 注释、示例命令、镜像引用、`MANIFEST.json` 里都不写 `<image_prefix>/...` 或 `<image_prefix>-*.tar`；
-  大小写变体同样禁止。镜像 tar 文件名按约定可含前缀，但 MANIFEST 只存 `tar_sha256`/`tar_bytes`，
-  校验时用 `sha256sum *.tar` 与 MANIFEST 对比；不要生成含 tar 文件名的 `.tar.sha256` 文本。
+  大小写变体同样禁止。外部 tar 文件名按约定可含前缀（不随交付目录下发），MANIFEST 只存
+  `tar_sha256`/`tar_bytes`；校验时在外部 tar 目录用 `sha256sum *.tar` 与 MANIFEST 对比；
+  不要生成含 tar 文件名的 `.tar.sha256` 文本。
 - 目标本身就是该命名空间产品、payload 里非写不可时：先停下问用户；**用户明确同意后**才用
   `DELIVERY_ALLOW_FORBIDDEN=1 scripts/delivery-check.sh <项目根>`（旧名 `DELIVERY_ALLOW_TOPSEC=1`
   仍兼容）放行（门禁降为警告），并在交付说明中记录这是经用户同意的例外。默认（不设变量）一律失败。
@@ -131,8 +142,8 @@ docker run -itdP "$IMG"
 ## 结构门禁（交付前必跑，非 0 不许宣称完成）
 
 ```bash
-scripts/clean-delivery.sh <项目根>    # 推荐：归档后自动在进程内跑门禁
-scripts/delivery-check.sh <项目根>    # 单独门禁检查（clean 已包含，无需重复）
+scripts/clean-delivery.sh <项目根> [--tar-dir <外部tar目录>]   # 推荐：归档后自动门禁
+scripts/delivery-check.sh <项目根> [--tar-dir <外部tar目录>]   # 单独门禁；缺省 sibling <项目>_artifacts 或 VUL_TAR_DIR
 ```
 
 共 9 项：
@@ -142,17 +153,21 @@ scripts/delivery-check.sh <项目根>    # 单独门禁检查（clean 已包含�
 2. 目录名是否含 ID；项目目录是否为 `<软件>_<版本>`（格式仅提示）
 3. `poc/*.py` 与 `*.pcap` 文件名是否含 ID
 4. 顶层与 `docs/`、`report/`、`reports/`、`analysis/` 下非索引 `.md` 是否含 ID
-5. `MANIFEST.json` schema：合法 JSON、schema=1、`software`/`version`/`title` 非空、
-   镜像 role/tag/digest、`verified_on`（多镜像/固件/声明 tar 必填）、固件溯源/emulation/checks/verification、
-   `FIRMWARE.md`、顶层 tar 与 `tar_sha256`/`tar_bytes` 绑定、ID 合法且不重复、verdict 三态、
-   evidence 非空、PASS 必须有 `verified_at` 与 `nonce`（纯固件镜像允许 `cves: []`）
+5. `MANIFEST.json` schema：合法 JSON、schema=1、`software`/`version`/`title` 非空、镜像 role/tag/digest、
+   `slimming` 瘦身审计（所有镜像必填，profile/bytes/methods/verified_digest/固件 rootfs_unchanged）、
+   `verified_on`（所有 CVE 必填且匹配某镜像 digest）、固件溯源/emulation/checks/verification、
+   `FIRMWARE.md`、外部 tar 目录按 `tar_sha256`/`tar_bytes` 匹配（交付目录内禁止 tar）、ID 合法且不重复、
+   verdict 三态、evidence 非空、PASS 必须有 `verified_at` 与 `nonce`（纯固件镜像允许 `cves: []`）
 6. 三件套与文件对应：登记文件存在且文件名含该条目的 ID；报告 `复现结果：<VERDICT>` 与 MANIFEST 一致、
    无模板占位符；PASS 必须 POC+PCAP+报告，且登记 `pcap_sha256` / `pcap_packets`；磁盘上出现但未登记的 ID 报错
 7. 证据完整性：每个含 pcap 的目录有 `SHA256SUMS` 且全部通过、每个 pcap 已登记且可解析、包数 > 0、
    与 `MANIFEST.json` 的 sha256/包数一致；PASS 的 pcap 必须包含 manifest `nonce`
 8. POC 协议静态检查：`poc/*.py` 可编译且源码包含 `REPRO_VERDICT` 输出协议
-9. 清洁度：无 `.log`、无 `.pcap.sha256`、无 `.tar.sha256`、无隐藏项、顶层与各交付目录无非交付物
-   （顶层已登记 `*.tar` 是交付物，可保留）
+9. 清洁度：无 `.log`、无 `.pcap.sha256`、无 `.tar.sha256`、无隐藏项、交付目录内无任何 `*.tar`（移到外部
+   目录），顶层与各交付目录无非交付物
 
-**门禁只做结构检查**；动态复现结论由 `repro-verify.sh` 负责。两者都过才算可交付，汇报时分别说明。
+**门禁只做结构检查**；动态复现结论由 `repro-verify.sh` 负责。外部 tar 目录解析优先级：
+`--tar-dir DIR` > 环境变量 `VUL_TAR_DIR` > sibling `<项目>_artifacts`；目录位于交付目录内或 tar 为符号链接
+均失败；外部目录中未被 MANIFEST 声明的旧 tar 不报错。`export-image.sh --manifest` 默认写 sibling，
+`--out-dir DIR` 可自定义外部目录，拒绝写入交付目录内。两者都过才算可交付，汇报时分别说明。
 门禁通过输出 `DELIVERY_CHECK: PASS`；否则 `DELIVERY_CHECK: FAIL` 并退出 1。

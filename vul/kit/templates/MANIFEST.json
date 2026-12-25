@@ -5,7 +5,18 @@
   "image": {
     "tag": "<标签>",
     "digest": "sha256:<64 位小写 hex；docker image inspect --format '{{.Id}}' 或 RepoDigests>",
-    "role": "repro"
+    "role": "repro",
+    "tar_sha256": "<64 位小写 hex；外部交付 tar 的 sha256>",
+    "tar_bytes": 1,
+    "slimming": {
+      "profile": "repro-rebuild",
+      "before_bytes": 1,
+      "after_bytes": 1,
+      "methods": [
+        "<瘦身手段，如 multi-stage-build / slim-base；不得为空>"
+      ],
+      "verified_digest": "sha256:<与 image.digest 相同>"
+    }
   },
   "cves": [
     {
@@ -19,7 +30,8 @@
       "pcap_packets": 1,
       "nonce": "<8-128 位 [A-Za-z0-9._-]；repro-verify 生成并写入，PCAP 必须包含它>",
       "report": "REPORT-CVE-2026-000000.md",
-      "verified_at": "2026-01-01T00:00:00Z"
+      "verified_at": "2026-01-01T00:00:00Z",
+      "verified_on": "sha256:<与 image.digest 相同>"
     }
   ]
 }

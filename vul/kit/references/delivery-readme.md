@@ -3,8 +3,11 @@
 每个镜像配一份 README，面向**拿到 tar 的人**，不是面向构建者。缺项会让使用者
 以为镜像是坏的。
 
-- 导入命令 + sha256 校验（tar 校验和以 `MANIFEST.json` 的 `tar_sha256`/`tar_bytes` 为准；
+- **外部 tar 的交付位置/获取方式** + 导入命令 + sha256 校验（tar 不在交付目录内，交付人放在自定义外部
+  目录或默认 sibling `<项目>_artifacts`；校验和以 `MANIFEST.json` 的 `tar_sha256`/`tar_bytes` 为准；
   README 用 `*.tar` 自发现，不写含 `forbidden_literals` 的文件名；不要依赖 `.tar.sha256` 伴生文件）
+- 镜像瘦身审计摘要（`slimming.profile`、before/after bytes、methods；固件镜像说明 firmware-lossless /
+  `rootfs_unchanged: true`，不裁剪原厂 rootfs）
 - 启动命令、`docker port` 查端口、**注明 `-P` 每次重新分配端口**
 - 默认凭据（账号/口令/数据库），以及可用环境变量覆盖
 - 一键验证方式（访问哪个 URL 应该看到什么）
