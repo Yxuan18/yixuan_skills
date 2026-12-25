@@ -22,6 +22,7 @@ yixuan_skills/
 │       ├── main.py
 │       └── requirements.txt
 ├── cve-http-filter/      # CVE AV:N 远程漏洞筛选与推送工具
+├── cve-triage/           # CVE 报告复现优先级排序与 Docker 可复现筛选
 ├── pcap-generator/       # PCAP 文件生成工具
 ├── mail-qq/              # QQ 邮箱 SMTP 发送工具
 ├── cnnvd_format/         # CNNVD XML 格式转换工具
@@ -84,6 +85,22 @@ python3 main.py
 - "CVE筛选发企业微信"
 - "跑一次新的 CVE"
 - "过一遍，发我企业微信"
+
+### cve-triage
+
+对 `daily-cve-report` 输出的 `cve_report_<date>.md` 做"最值得复现"优先级排序：模型给出 E/I/R/F 启发式评分与是否 Docker 可复现判定（附原文证据），脚本校验、计分、排序并每 10 条一组渲染 `_ranked.md` 与 `_ranked_docker.md`（附排除清单）。
+
+```bash
+cd cve-triage
+# 1) 解析报告；2) 模型按 RUBRIC.md 写 cve_report_<date>_judgments.json
+python3 scripts/parse_report.py ../daily-cve-report/cve_report_YYYY-MM-DD.md --out /tmp/cve_entries.json
+# 3) 校验；4) 渲染（--docker-only 生成 Docker 版，--no-firmware 同时排除固件仿真）
+python3 scripts/build_ranked.py ../daily-cve-report/cve_report_YYYY-MM-DD.md ../daily-cve-report/cve_report_YYYY-MM-DD_judgments.json --check
+python3 scripts/build_ranked.py ../daily-cve-report/cve_report_YYYY-MM-DD.md ../daily-cve-report/cve_report_YYYY-MM-DD_judgments.json
+python3 scripts/build_ranked.py ../daily-cve-report/cve_report_YYYY-MM-DD.md ../daily-cve-report/cve_report_YYYY-MM-DD_judgments.json --docker-only
+```
+
+环境变量：`CVE_TRIAGE_WEIGHTS`（默认 `E=0.40,I=0.35,R=0.25`）；测试在 `cve-triage/tests/`。
 
 ### pcap-generator
 

@@ -40,6 +40,7 @@ tests/
 !cnnvd_format/tests/
 !pcap-generator/tests/
 !mail-qq/tests/
+!cve-triage/tests/
 .pytest_cache/
 requirements-test.txt
 

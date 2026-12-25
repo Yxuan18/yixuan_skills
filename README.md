@@ -8,6 +8,7 @@
 |-------|------|-----------|
 | **daily-cve-report** | 从 NVD 获取 CVSS ≥ 7.0 高危漏洞，生成安全日报 | `今日 CVE`、`生成 CVE 报告` |
 | **cve-http-filter** | 从 GitHub CVE 文档筛选远程 HTTP 可触发漏洞（AV:N） | `筛选远程HTTP漏洞`、`CVE筛选发企业微信` |
+| **cve-triage** | 对 CVE 日报做复现优先级排序（E/I/R/F 启发式评分）并筛出 Docker 可复现项 | `CVE 排序`、`复现优先级`、`Docker 可复现排序` |
 | **pcap-generator** | 生成 PCAP 文件用于 Suricata 规则测试 | `生成PCAP`、`simulate HTTP traffic` |
 | **mail-qq** | 通过 QQ 邮箱 SMTP 发送邮件，支持 HTML/附件/抄送 | `发送邮件`、`发邮件通知` |
 | **cnnvd-format** | 将 CNNVD 新格式 XML 转换为旧格式（标签重命名 + 结构归一），可选择性删除 `<PAV>` 节点 | `CNNVD 转换`、`去除 CNNVD PAV` |
@@ -42,6 +43,20 @@
 - `SKILL.md` — 触发词 + 快速启动
 - `CONFIG.md` — 环境变量 + 代理配置
 - `TROUBLESHOOTING.md` — 常见问题处理
+
+### cve-triage
+对 `daily-cve-report` 产出的 `cve_report_<date>.md` 按"最值得复现"排序：模型逐条给出 E/I/R/F 启发式评分与是否 Docker 可复现判定（附 Situation 原文证据），脚本确定性校验、计分、排序并每 10 条一组渲染。
+
+| 触发词 | 说明 |
+|--------|------|
+| `CVE 排序`、`漏洞排序` | 生成 `_ranked.md`（全量）与 `_ranked_docker.md`（Docker 可复现） |
+| `复现优先级`、`最值得复现的漏洞` | 按影响范围分排序 |
+| `Docker 可复现排序`、`rank CVE report` | 仅保留 Docker 可复现项并附排除清单 |
+
+**文档：**
+- `SKILL.md` — 触发词、四步工作流与对抗式约束
+- `RUBRIC.md` — E/I/R/F 评分细则、Docker 可复现口径、judgments JSON 结构
+- 环境变量：`CVE_TRIAGE_WEIGHTS`（默认 `E=0.40,I=0.35,R=0.25`）
 
 ### pcap-generator
 生成 PCAP 文件用于 Suricata 规则测试。
@@ -103,6 +118,13 @@ yixuan_skills/
 │   ├── CONFIG.md
 │   ├── TROUBLESHOOTING.md
 │   └── cve_http_filter.py
+├── cve-triage/
+│   ├── SKILL.md              # 工作流 + 对抗式约束
+│   ├── RUBRIC.md             # E/I/R/F 评分细则 + Docker 口径
+│   ├── scripts/
+│   │   ├── parse_report.py   # 报告 Markdown -> JSON
+│   │   └── build_ranked.py   # 校验 judgments + 计分排序渲染
+│   └── tests/                # unittest + fixtures
 ├── pcap-generator/
 │   ├── SKILL.md
 │   ├── PATTERNS.md           # curl 模式
