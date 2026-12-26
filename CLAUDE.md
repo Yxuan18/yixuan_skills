@@ -23,6 +23,7 @@ yixuan_skills/
 │       └── requirements.txt
 ├── cve-http-filter/      # CVE AV:N 远程漏洞筛选与推送工具
 ├── cve-triage/           # CVE 报告复现优先级排序与 Docker 可复现筛选
+├── nightly-cve-repro/    # 夜间 CVE 复现流水线编排（日报→triage→复现→同步→简报）
 ├── pcap-generator/       # PCAP 文件生成工具
 ├── mail-qq/              # QQ 邮箱 SMTP 发送工具
 ├── cnnvd_format/         # CNNVD XML 格式转换工具
@@ -101,6 +102,12 @@ python3 scripts/build_ranked.py ../daily-cve-report/cve_report_YYYY-MM-DD.md ../
 ```
 
 环境变量：`CVE_TRIAGE_WEIGHTS`（默认 `E=0.40,I=0.35,R=0.25`）；测试在 `cve-triage/tests/`。
+
+### nightly-cve-repro
+
+夜间 CVE 复现流水线编排器：北京时间 23:40 跑 `daily-cve-report` 日报 → `/cve-triage` 排序 → 按 `_ranked_docker.md` 排队调用 `vul` 复现（开启候选扩展，`max_parallel=2`）→ 次日 08:10 停派新 seed/扩展候选并 drain → 仅严格 only-PASS（独立门禁 PASS 且 MANIFEST 全 PASS）交付物同步到 GitHub labs → `/lark-im` 发简报。确定性阶段由 `scripts/nightly.py` 提供（`init/preflight/report/triage-check/triage-render/queue-*/verify-item/finalize/sync/notify-*`）。
+
+环境变量：`NIGHTLY_BASE`（默认 `/home/wsl/chat`）、`NIGHTLY_DAILY_DIR`、`NIGHTLY_TRIAGE_DIR`、`NIGHTLY_VUL_KIT`、`NIGHTLY_TAR_DIR`、`NIGHTLY_GH_DIR`；测试在 `nightly-cve-repro/tests/`。
 
 ### pcap-generator
 

@@ -9,6 +9,7 @@
 | **daily-cve-report** | 从 NVD 获取 CVSS ≥ 7.0 高危漏洞，生成安全日报 | `今日 CVE`、`生成 CVE 报告` |
 | **cve-http-filter** | 从 GitHub CVE 文档筛选远程 HTTP 可触发漏洞（AV:N） | `筛选远程HTTP漏洞`、`CVE筛选发企业微信` |
 | **cve-triage** | 对 CVE 日报做复现优先级排序（E/I/R/F 启发式评分）并筛出 Docker 可复现项 | `CVE 排序`、`复现优先级`、`Docker 可复现排序` |
+| **nightly-cve-repro** | 夜间 CVE 复现流水线编排：23:40 日报 → triage 排序 → vul 复现（含扩展）→ 次日 08:10 停派 drain → 仅严格 PASS 同步 GitHub labs 并飞书简报 | `夜间 CVE 复现`、`隔夜 CVE 流水线`、`nightly CVE pipeline` |
 | **pcap-generator** | 生成 PCAP 文件用于 Suricata 规则测试 | `生成PCAP`、`simulate HTTP traffic` |
 | **mail-qq** | 通过 QQ 邮箱 SMTP 发送邮件，支持 HTML/附件/抄送 | `发送邮件`、`发邮件通知` |
 | **cnnvd-format** | 将 CNNVD 新格式 XML 转换为旧格式（标签重命名 + 结构归一），可选择性删除 `<PAV>` 节点 | `CNNVD 转换`、`去除 CNNVD PAV` |
@@ -57,6 +58,20 @@
 - `SKILL.md` — 触发词、四步工作流与对抗式约束
 - `RUBRIC.md` — E/I/R/F 评分细则、Docker 可复现口径、judgments JSON 结构
 - 环境变量：`CVE_TRIAGE_WEIGHTS`（默认 `E=0.40,I=0.35,R=0.25`）
+
+### nightly-cve-repro
+夜间 CVE 复现流水线编排器：北京时间 23:40 生成当日日报，调用 `/cve-triage` 产出排序，按排名用 `vul` 复现（开启候选扩展），次日 08:10 停止新 seed 和新扩展候选并排空在跑任务，严格 only-PASS 交付物同步到 GitHub labs，并用 `/lark-im` 发送简报。
+
+| 触发词 | 说明 |
+|--------|------|
+| `夜间 CVE 复现`、`隔夜 CVE 流水线` | 启动完整夜间流水线 |
+| `nightly CVE pipeline`、`跑今晚 CVE 复现流水线` | 同上（英文/口语触发） |
+
+**文档：**
+- `SKILL.md` — 锁定策略、编排流程、状态路径与时间线速查
+- `scripts/nightly.py` — 确定性阶段 CLI（init/preflight/report/triage/queue/verify/finalize/sync/notify）
+- 环境变量：`NIGHTLY_BASE`、`NIGHTLY_DAILY_DIR`、`NIGHTLY_TRIAGE_DIR`、`NIGHTLY_VUL_KIT`、`NIGHTLY_TAR_DIR`、`NIGHTLY_GH_DIR`
+- 测试：`tests/test_nightly.py`（`python3 -m unittest discover -s nightly-cve-repro/tests`）
 
 ### pcap-generator
 生成 PCAP 文件用于 Suricata 规则测试。
@@ -125,6 +140,11 @@ yixuan_skills/
 │   │   ├── parse_report.py   # 报告 Markdown -> JSON
 │   │   └── build_ranked.py   # 校验 judgments + 计分排序渲染
 │   └── tests/                # unittest + fixtures
+├── nightly-cve-repro/
+│   ├── SKILL.md              # 编排流程 + 锁定策略
+│   ├── scripts/
+│   │   └── nightly.py        # 确定性阶段 CLI
+│   └── tests/                # unittest
 ├── pcap-generator/
 │   ├── SKILL.md
 │   ├── PATTERNS.md           # curl 模式

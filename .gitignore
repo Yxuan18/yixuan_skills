@@ -41,6 +41,7 @@ tests/
 !pcap-generator/tests/
 !mail-qq/tests/
 !cve-triage/tests/
+!nightly-cve-repro/tests/
 .pytest_cache/
 requirements-test.txt
 
