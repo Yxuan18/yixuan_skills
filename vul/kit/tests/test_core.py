@@ -8,6 +8,8 @@ streaming, single-process spawn counts and docker fast paths.
 """
 import contextlib
 import hashlib
+import http.server
+import importlib.util
 import io
 import json
 import os
@@ -17,6 +19,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from unittest import mock
 
@@ -1251,6 +1254,82 @@ def test_cveorg_adapter_and_cache():
           str(picked))
 
 
+def test_poc_template_self_contained():
+    tpl_path = os.path.join(KIT, "templates", "poc-template.py")
+    src = open(tpl_path, encoding="utf-8").read()
+    check("template is single-file stdlib-only",
+          "from _poc_runtime" not in src and
+          "import requests" not in src and "REPRO_VERDICT" in src)
+
+    spec = importlib.util.spec_from_file_location("_poc_template_test", tpl_path)
+    tpl = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tpl)
+
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        checks = tpl.Checks()
+        empty_ok = checks.all_ok
+        checks.add("pass", True, "evidence")
+        one_ok = checks.all_ok
+    check("template Checks requires nonempty all-pass",
+          not empty_ok and one_ok, buf.getvalue())
+
+    buf = io.StringIO()
+    code = None
+    try:
+        with contextlib.redirect_stdout(buf):
+            tpl.finish("PASS", "")
+    except SystemExit as e:
+        code = e.code
+    check("template finish downgrades PASS without evidence",
+          code == 1 and "REPRO_VERDICT: FAIL PASS 缺少证据说明" in buf.getvalue(),
+          f"code={code} out={buf.getvalue()}")
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        seen = {}
+
+        def do_GET(self):
+            Handler.seen = {"nonce": self.headers.get("X-Repro-Nonce"),
+                            "path": self.path}
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+        def log_message(self, fmt, *args):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        with Env(REPRO_NONCE="RV-TEMPLATE-1"):
+            st, body = tpl.http_request(
+                f"http://127.0.0.1:{srv.server_port}/probe")
+        check("template http_request sends REPRO_NONCE header",
+              st == 200 and body == "ok" and
+              Handler.seen.get("nonce") == "RV-TEMPLATE-1", str(Handler.seen))
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=5)
+
+    with tempfile.TemporaryDirectory() as d:
+        pdir = os.path.join(d, "poc")
+        os.makedirs(pdir)
+        poc = os.path.join(pdir, "cve-2026-999999.py")
+        shutil.copy(tpl_path, poc)
+        r = subprocess.run(
+            [sys.executable, poc, "--target", "127.0.0.1", "--port", "1"],
+            capture_output=True, text=True)
+        lines = [ln for ln in r.stdout.splitlines() if ln.strip()]
+        last = lines[-1] if lines else ""
+        check("standalone template runs from poc/ with no helper file",
+              r.returncode == 4 and
+              last.startswith("REPRO_VERDICT: UNVERIFIED ") and
+              os.listdir(pdir) == ["cve-2026-999999.py"],
+              f"rc={r.returncode} out={r.stdout!r} err={r.stderr!r} files={os.listdir(pdir)}")
+
+
 def main():
     print("== core in-process tests ==")
     tests = [
@@ -1265,6 +1344,7 @@ def main():
         ("evidence_archive_streaming_fault", test_evidence_archive_streaming_fault),
         ("lib_no_python_spawn", test_lib_no_python_spawn_and_id_sync),
         ("repro_single_engine_spawn", test_repro_single_engine_spawn),
+        ("poc_template_self_contained", test_poc_template_self_contained),
         ("concurrency_and_kill_fault", test_concurrency_and_kill_fault),
         ("export_inspect_stream_hash", test_export_inspect_and_stream_hash),
     ]

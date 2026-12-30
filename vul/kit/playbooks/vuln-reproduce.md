@@ -23,7 +23,7 @@ bash "$KIT/scripts/preflight.sh" --profile repro   # 末行应为 PREFLIGHT: PAS
 ## 2. 写 PoC 并严格验证（抓包一体化，推荐）
 
 ```bash
-cp "$KIT/templates/poc-template.py" poc/cve-<ID>.py     # 复制改，别从零写
+cp "$KIT/templates/poc-template.py" poc/cve-<ID>.py     # 单文件复制，只改 run()，别从零写
 "$KIT/scripts/repro-verify.sh" poc/cve-<ID>.py --target <host/URL> --cve <ID> \
     --capture-port <宿主端口> --update-manifest
 ```
@@ -35,6 +35,8 @@ cp "$KIT/templates/poc-template.py" poc/cve-<ID>.py     # 复制改，别从零�
   单次抓包上限 `--max-secs` 默认取配置 `capture.default_max_secs`（300）。
 - **PoC 必须把 `REPRO_NONCE` 带进请求**：模板 `http_request()` 会自动加 `X-Repro-Nonce` 头；原始 TCP
   把 `nonce_bytes()` 放进 payload。PCAP 里找不到 nonce → 判 FAIL（证据不是本次运行的流量）。
+- 模板是单文件自包含的：`poc/` 下只保留每条 CVE 的 PoC 文件（`cve-<ID>.py`），直接
+  `python3 poc/cve-<ID>.py` 即可重跑；不要放公共 helper。
 - `evidence/<ID>.pcap` 已存在时归档会拒绝覆盖；确认要替换用 `--force`。
 - 协议行：最后一行 `REPRO_VERDICT: PASS|FAIL|UNVERIFIED <证据>`（严格大小写，无子串匹配）。
 - `PASS` 必须带非空证据、退出码 0、PCAP 可验证且包含本次 nonce。

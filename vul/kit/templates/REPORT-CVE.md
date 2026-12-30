@@ -14,7 +14,7 @@
   - 触发：<触发输入下的响应/状态/崩溃>
 - 证据（本目录）：
   - `evidence/CVE-XXXX-XXXXX.pcap` —— N 帧真实抓包（sha256 见 `evidence/SHA256SUMS`）
-  - `poc/cve-XXXX-XXXXX.py` —— 可独立运行的 PoC，末行 `REPRO_VERDICT: PASS ...`
+  - `poc/cve-XXXX-XXXXX.py` —— 单文件可独立运行的 PoC，末行 `REPRO_VERDICT: PASS ...`
   - 本报告 —— 含 pcap 逐流摘要、关键响应字节/日志原文
 
 ## 2. 前置条件与边界

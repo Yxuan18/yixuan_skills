@@ -25,7 +25,7 @@
 
 | 产物 | 推荐路径 | 要求 |
 |---|---|---|
-| POC | `poc/cve-<id>.py` | 文件名必须含 ID；`_` 开头的辅助文件与 `__init__.py` 除外 |
+| POC | `poc/cve-<id>.py` | 文件名必须含 ID；单文件自包含，可直接 `python3` 运行；`poc/` 不交付辅助文件 |
 | PCAP | `evidence/CVE-<id>.pcap` | 文件名必须含 ID；**不要 `.pcap.sha256` 单文件** |
 | 文档 | `REPORT-CVE-<id>.md` 或 `docs/CVE-<id>.md` | 文件名必须含 ID |
 | 扩展候选文档 | `docs/<种子 CVE>-nvd-candidates.md` | 文件名必须是种子完整 CVE ID + `-nvd-candidates.md`（沿用旧名以兼容门禁；内容可来自 NVD/CVE.org；`nvd-search.sh --write-doc` 严格校验并限制在 `docs/`）；被跳过/未尝试的候选 ID 只能出现在正文，不能用于文件名 |
