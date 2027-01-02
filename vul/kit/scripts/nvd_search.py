@@ -264,6 +264,33 @@ def _seed_products_from(record):
     return products, product_list
 
 
+def load_exclude_ids(path="", inline=""):
+    """Load extra excluded CVE IDs from a newline file and/or inline list.
+
+    Missing/unreadable file is an error (fail closed) so a nightly worker never
+    silently loses historical dedupe. Invalid tokens are ignored for the file
+    form; inline tokens are upper-cased as given.
+    """
+    out = set()
+    for tok in re.split(r"[\s,]+", str(inline or "").strip()):
+        if tok:
+            out.add(tok.upper())
+    if path:
+        with open(path, "r", encoding="utf-8") as fh:
+            for line in fh:
+                line = line.split("#", 1)[0].strip()
+                if not line:
+                    continue
+                found = re.findall(
+                    r"(?:CVE-\d{4}-\d{4,}|GHSA-[0-9A-Za-z]{4}-[0-9A-Za-z]{4}-[0-9A-Za-z]{4}|"
+                    r"VULN-[A-Za-z0-9_-]+)", line, re.IGNORECASE)
+                if found:
+                    out.update(x.upper() for x in found)
+                elif re.fullmatch(r"[A-Za-z0-9._-]+", line):
+                    out.add(line.upper())
+    return out
+
+
 def run_search(args, cfg):
     exp = cfg.get("expand", {})
     seed = args.seed.strip().upper()
@@ -281,6 +308,15 @@ def run_search(args, cfg):
         return base, EXIT_USAGE
 
     existing_ids, manifest_software, manifest_version, warnings, discovered_ids = scan_project(project)
+    try:
+        extra_excludes = load_exclude_ids(getattr(args, "exclude_ids_file", ""),
+                                          getattr(args, "exclude_ids", ""))
+    except OSError as e:
+        base["error"] = f"排除列表不可读: {e}"
+        return base, EXIT_USAGE
+    existing_ids.update(extra_excludes)
+    base["exclude_ids_file"] = getattr(args, "exclude_ids_file", "") or None
+    base["excluded_extra_count"] = len(extra_excludes)
     base["warnings"].extend(warnings)
     warnings = base["warnings"]
     if seed in discovered_ids and not getattr(args, "allow_recursive", False):
@@ -607,6 +643,10 @@ def main(argv=None):
     ap.add_argument("--json", action="store_true", help="输出纯 JSON")
     ap.add_argument("--out", default="", help="把 JSON 结果写入文件")
     ap.add_argument("--write-doc", default="", help="把候选表写入 Markdown（文件名需含种子 ID）")
+    ap.add_argument("--exclude-ids-file", default="",
+                    help="额外排除的 CVE ID 列表文件（每行一个 ID；用于跨项目/跨轮次去重）")
+    ap.add_argument("--exclude-ids", default="",
+                    help="额外排除的 CVE ID（逗号/空格分隔；用于跨项目/跨轮次去重）")
     ap.add_argument("--allow-recursive", action="store_true",
                     help="允许对 MANIFEST 中带 discovered_from 的候选种子再次扩展（默认禁止）")
     args = ap.parse_args(argv)
